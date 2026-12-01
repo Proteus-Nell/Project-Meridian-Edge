@@ -26,16 +26,14 @@ their recipients' queues, addressed to them, and reaching into another user's
 queue is not a capability this server grants anyone. Cooperative deletion of
 already-delivered messages is the client's /delete, over the ratchet.
 
-Known limitation, matching recover.py: a WebSocket attached before the deletion
-keeps its socket until it disconnects or idles out. Its token is already gone,
-so it can neither send nor receive anything new.
+Every WebSocket the account had open is closed as well, since its token is gone.
 """
 
 from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
@@ -52,18 +50,28 @@ from ..models import (
     User,
 )
 from ..security_log import record_security_event
+from ..ws import WsHub, close_sessions_from_thread
 
 router = APIRouter(prefix="/v1")
 
 
 @router.post("/account/delete", status_code=204)
 def delete_account(
+    request: Request,
     session: Annotated[Session, Depends(get_session)],
     ctx: Annotated[AuthContext, Depends(require_auth)],
 ) -> Response:
     user_id = ctx.user.id
     uid = ctx.user.uid
 
+    # Lock the account row before touching its children. A concurrent insert
+    # that references it (a message queued for it, a prekey upload, a socket's
+    # token rotation) has to share-lock that row to check its foreign key, so it
+    # now waits for this transaction instead of slipping a child row in between
+    # the deletes below, which made the final DELETE fail on the foreign key and
+    # roll the whole duress deletion back. A no-op on SQLite, which serializes
+    # writers anyway.
+    session.execute(select(User.id).where(User.id == user_id).with_for_update())
     # Children first: every table referencing users.id has to be empty before
     # the row it points at can go.
     batch_ids = list(
@@ -84,6 +92,8 @@ def delete_account(
     session.execute(delete(LoginNonce).where(LoginNonce.uid == uid))
     session.execute(delete(User).where(User.id == user_id))
     session.commit()
+    hub: WsHub = request.app.state.ws_hub
+    close_sessions_from_thread(hub, user_id)
 
     # Worth recording that an account ceased to exist - but never which one, and
     # never that a duress passphrase might have been the cause. The event says

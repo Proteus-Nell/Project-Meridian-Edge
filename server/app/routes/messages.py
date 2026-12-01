@@ -15,6 +15,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
@@ -107,14 +108,26 @@ async def send_message(
             "queue_full", endpoint=request.url.path, client_ip=_client_ip(request)
         )
         raise HTTPException(status_code=507, detail="queue_full")
-    row = QueuedMessage(recipient_user_id=recipient.id, envelope=envelope, created_at=now)
+    recipient_id = recipient.id
+    row = QueuedMessage(recipient_user_id=recipient_id, envelope=envelope, created_at=now)
     session.add(row)
-    session.commit()
+    try:
+        # Flushed first so the id is known without reading the row back after
+        # the commit: that read-back would open a fresh transaction held across
+        # the push below, and fail outright if the row was acked meanwhile.
+        session.flush()
+        message_id = row.id
+        session.commit()
+    except IntegrityError:
+        # The recipient was deleted between the lookup and the insert. That is
+        # the same outcome as an unknown recipient, so it gets the same answer.
+        session.rollback()
+        return
 
     hub: WsHub = request.app.state.ws_hub
     await hub.push(
-        recipient.id,
-        {"type": "message", "id": row.id, "envelope": base64.b64encode(envelope).decode()},
+        recipient_id,
+        {"type": "message", "id": message_id, "envelope": base64.b64encode(envelope).decode()},
     )
 
 

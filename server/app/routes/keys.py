@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from ..auth import AuthContext, require_auth
 from ..constants import OPK_UNCONSUMED_CAP
 from ..deps import get_session
-from ..models import OneTimePrekey, OpkBatch, SignedPrekey
+from ..models import OneTimePrekey, OpkBatch, SignedPrekey, User
 from ..rate_limit import TokenBucketLimiter
 from ..schemas import KeysStatusResponse, OpkUploadRequest, SpkUploadRequest
 from ..security_log import record_security_event
@@ -76,6 +76,9 @@ def upload_opks(
     ctx: Annotated[AuthContext, Depends(require_auth)],
 ) -> None:
     _check_upload_budget(request, ctx.user.uid)
+    # Row-lock the account so two concurrent uploads cannot both count the pool
+    # before either inserts and together overshoot the cap.
+    session.execute(select(User.id).where(User.id == ctx.user.id).with_for_update())
     unconsumed = session.execute(
         select(func.count())
         .select_from(OneTimePrekey)

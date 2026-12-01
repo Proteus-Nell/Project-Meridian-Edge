@@ -20,7 +20,7 @@ from sqlalchemy import CursorResult, select, update
 from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
-from ..deps import get_session
+from ..deps import get_session, route_template
 from ..models import OneTimePrekey, OpkBatch, SignedPrekey, User
 from ..rate_limit import TokenBucketLimiter
 from ..schemas import BundleOpk, BundleResponse
@@ -59,7 +59,7 @@ def fetch_bundle(
         # The limiter keys on the UID; the log deliberately does not - endpoint
         # and source IP only, no account identifier.
         record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_ip(request)
+            "rate_limit_exceeded", endpoint=route_template(request), client_ip=_client_ip(request)
         )
         raise HTTPException(status_code=429, detail="rate_limited")
 
@@ -74,7 +74,9 @@ def fetch_bundle(
         else session.execute(
             select(SignedPrekey)
             .where(SignedPrekey.user_id == target.id)
-            .order_by(SignedPrekey.uploaded_at.desc())
+            # id breaks a tie on uploaded_at (two uploads in one clock tick), so
+            # the newer row wins instead of whichever the table returns first.
+            .order_by(SignedPrekey.uploaded_at.desc(), SignedPrekey.id.desc())
             .limit(1)
         ).scalar_one_or_none()
     )
@@ -83,9 +85,14 @@ def fetch_bundle(
         # Full timing uniformity is a further hardening step.
         raise _not_found()
 
+    # Read before the claim: _claim_opk commits or rolls back, and a rollback
+    # expires every loaded row, which would turn these reads into fresh queries
+    # that fail outright if the account was deleted in between.
+    target_id = target.id
+    ik_pub, spk_pub, spk_sig = target.ik_pub, latest_spk.pub, latest_spk.sig
     bundle_opk: BundleOpk | None = None
     if opk:
-        claimed = _claim_opk(session, target.id)
+        claimed = _claim_opk(session, target_id)
         if claimed is not None:
             batch = session.get(OpkBatch, claimed.batch_id)
             if batch is not None:
@@ -100,9 +107,9 @@ def fetch_bundle(
                     root_sig=_b64(batch.root_sig),
                 )
     return BundleResponse(
-        ik_pub=_b64(target.ik_pub),
-        spk_pub=_b64(latest_spk.pub),
-        spk_sig=_b64(latest_spk.sig),
+        ik_pub=_b64(ik_pub),
+        spk_pub=_b64(spk_pub),
+        spk_sig=_b64(spk_sig),
         opk=bundle_opk,
     )
 

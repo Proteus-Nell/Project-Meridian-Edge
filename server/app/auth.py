@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .constants import SESSION_IDLE_SECONDS
-from .deps import get_session
+from .deps import get_session, route_template
 from .models import SessionToken, User
 from .security import hash_token
 from .security_log import record_security_event
@@ -70,7 +70,7 @@ def require_auth(
         # expired). Logged coarsely - the three are indistinguishable here too.
         record_security_event(
             "auth_failure",
-            endpoint=request.url.path,
+            endpoint=route_template(request),
             client_ip=_client_ip(request),
             reason="invalid_token",
         )

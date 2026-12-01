@@ -12,6 +12,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+# Past this many keys the map is swept of buckets that have refilled to full,
+# which carry no state a fresh bucket would not. Without it every address that
+# ever made a request keeps an entry for the life of the process.
+_PRUNE_THRESHOLD = 10_000
+
 
 @dataclass
 class _Bucket:
@@ -37,6 +42,8 @@ class TokenBucketLimiter:
         with self._lock:
             bucket = self._buckets.get(key)
             if bucket is None:
+                if len(self._buckets) >= _PRUNE_THRESHOLD:
+                    self._prune(now)
                 bucket = _Bucket(tokens=self._capacity, updated=now)
                 self._buckets[key] = bucket
             else:
@@ -47,3 +54,13 @@ class TokenBucketLimiter:
                 bucket.tokens -= 1.0
                 return True
             return False
+
+    def _prune(self, now: float) -> None:
+        """Drop every bucket that has refilled to capacity (caller holds the lock)."""
+        full = [
+            key
+            for key, bucket in self._buckets.items()
+            if bucket.tokens + max(0.0, now - bucket.updated) * self._rate >= self._capacity
+        ]
+        for key in full:
+            del self._buckets[key]

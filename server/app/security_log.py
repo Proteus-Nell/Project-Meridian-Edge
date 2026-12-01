@@ -49,6 +49,12 @@ _logger = logging.getLogger("meridian_edge.security")
 _ERROR_EVENTS = frozenset({"signature_verification_failed"})
 
 
+def _field(value: str) -> str:
+    """Replace whitespace and control characters, the two things that could
+    split one field into several or end the line early."""
+    return "".join("_" if ch.isspace() or not ch.isprintable() else ch for ch in value)
+
+
 def record_security_event(
     event: SecurityEvent,
     *,
@@ -59,14 +65,15 @@ def record_security_event(
     """Emit one privacy-minimal security event as a stable key=value line.
 
     `endpoint`, `reason` and `event` come only from fixed in-code vocabularies,
-    and `client_ip` is the socket peer (never a client-supplied header), so no
-    field can carry attacker-controlled text into the log line.
+    and `client_ip` is the socket peer (never a client-supplied header). Every
+    field is still passed through _field, so a future caller that slips and
+    hands over request text cannot forge an extra key=value pair or a line.
     """
-    parts = [f"security_event={event}", f"endpoint={endpoint}"]
+    parts = [f"security_event={event}", f"endpoint={_field(endpoint)}"]
     if client_ip is not None:
-        parts.append(f"client_ip={client_ip}")
+        parts.append(f"client_ip={_field(client_ip)}")
     if reason is not None:
-        parts.append(f"reason={reason}")
+        parts.append(f"reason={_field(reason)}")
     line = " ".join(parts)
     if event in _ERROR_EVENTS:
         _logger.error(line)

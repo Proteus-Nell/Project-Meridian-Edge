@@ -146,7 +146,10 @@ def create_app(
     engine = make_engine(url)
     # create_all stands in for migrations; revisit when the schema grows.
     Base.metadata.create_all(engine)
-    app.state.sessionmaker = sessionmaker(engine)
+    # expire_on_commit=False: every read after a commit would otherwise be a
+    # fresh SELECT, run on the event loop in the async routes, opening a new
+    # transaction that stays open across their awaits.
+    app.state.sessionmaker = sessionmaker(engine, expire_on_commit=False)
     app.state.clock = clock
     app.state.ws_hub = WsHub()
     app.state.allowed_origins = allowed_origins

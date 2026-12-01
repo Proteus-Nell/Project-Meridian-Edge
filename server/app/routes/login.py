@@ -23,10 +23,10 @@ authentication control. The ML-DSA signature is what actually authenticates.
 from __future__ import annotations
 
 import secrets
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import CursorResult, select, update
 from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
@@ -38,6 +38,7 @@ from ..rate_limit import TokenBucketLimiter
 from ..schemas import ChallengeRequest, ChallengeResponse, TokenResponse, VerifyRequest
 from ..security import hash_token, new_session_token
 from ..security_log import record_security_event
+from ..ws import WsHub, close_sessions_from_thread
 
 router = APIRouter(prefix="/v1")
 
@@ -121,17 +122,29 @@ def verify(
         select(LoginNonce).where(LoginNonce.nonce == payload.nonce)
     ).scalar_one_or_none()
 
+    # Single-use regardless of outcome: a failed attempt burns the nonce. The
+    # burn is a conditional UPDATE so exactly one of two concurrent verifies
+    # of the same signed nonce can win it; a read-then-write would let both
+    # see it unconsumed and both mint a session.
+    burned = False
+    if row is not None and not row.consumed:
+        result = cast(
+            "CursorResult[Any]",
+            session.execute(
+                update(LoginNonce)
+                .where(LoginNonce.id == row.id, LoginNonce.consumed.is_(False))
+                .values(consumed=True)
+            ),
+        )
+        session.commit()
+        burned = result.rowcount == 1
     nonce_ok = (
         row is not None
-        and not row.consumed
+        and burned
         and now - row.issued_at <= NONCE_TTL_SECONDS
         and row.uid == payload.uid
         and row.origin == origin
     )
-    if row is not None and not row.consumed:
-        # Single-use regardless of outcome: a failed attempt burns the nonce.
-        row.consumed = True
-        session.commit()
 
     user = session.execute(
         select(User).where(User.uid == payload.uid)
@@ -172,8 +185,13 @@ def verify(
 
 @router.post("/logout", status_code=204)
 def logout(
+    request: Request,
     session: Annotated[Session, Depends(get_session)],
     ctx: Annotated[AuthContext, Depends(require_auth)],
 ) -> None:
     ctx.session_token.revoked = True
     session.commit()
+    # The socket this token opened goes with it; it would otherwise stay up on
+    # its own heartbeat and keep receiving (and acking) the queue.
+    hub: WsHub = request.app.state.ws_hub
+    close_sessions_from_thread(hub, ctx.user.id, only=ctx.session_token.id)
