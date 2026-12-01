@@ -1,4 +1,11 @@
 import { normalizeUid } from "../parser";
+import { DURATION_UNIT_SECONDS } from "./format";
+
+/** The timer range /timer can produce: 1m to 9999w, whole seconds. Anything
+ * else from a peer is not a timer: 1e308 seconds overflows the deadline to
+ * Infinity, which serializes as null and reads back as already expired. */
+const MIN_TIMER_SECONDS = DURATION_UNIT_SECONDS.m;
+const MAX_TIMER_SECONDS = 9999 * DURATION_UNIT_SECONDS.w;
 
 // The encrypted ratchet payload (body). Carries the message text, the moment
 // the sender sent it (so the recipient dates it from the sender's clock rather
@@ -169,7 +176,13 @@ export function decodeAppPayload(bytes: Uint8Array): AppPayload | null {
     gs?: unknown;
   };
   const text = typeof record.m === "string" ? record.m : null;
-  const tmr = typeof record.tmr === "number" && record.tmr > 0 ? record.tmr : null;
+  const tmr =
+    typeof record.tmr === "number" &&
+    Number.isInteger(record.tmr) &&
+    record.tmr >= MIN_TIMER_SECONDS &&
+    record.tmr <= MAX_TIMER_SECONDS
+      ? record.tmr
+      : null;
   // Only finiteness is checked here; how far a peer's clock is allowed to
   // disagree with ours is a receive-side policy, applied once in stampIncoming.
   const sentAt = typeof record.t === "number" && Number.isFinite(record.t) ? record.t : null;

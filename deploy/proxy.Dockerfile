@@ -28,5 +28,7 @@ RUN addgroup -S meridian_edge && adduser -S meridian_edge -G meridian_edge \
     && touch /var/run/nginx.pid && chown meridian_edge:meridian_edge /var/run/nginx.pid
 USER meridian_edge
 
-EXPOSE 443
+# nginx.conf listens on these non-privileged ports (the non-root user cannot
+# bind 80/443); compose maps the host's 80/443 onto them.
+EXPOSE 8080 8443
 CMD ["nginx", "-g", "daemon off;"]

@@ -18,7 +18,7 @@ import { favouriteMark, normalizeContact, sortContacts } from "./records";
 import type { Contact, PendingRequest } from "./records";
 import { loadGroups } from "./groups";
 import { recordMessage } from "./messaging";
-import { renderHome } from "./views";
+import { focusHome, renderHome } from "./views";
 
 export async function doAdd(
   x: ExecutorInternals,
@@ -30,6 +30,13 @@ export async function doAdd(
     return;
   }
   const name = alias ?? uid;
+  // Contacts are keyed by alias: adding under a name another UID already uses
+  // would silently replace that contact, pinned key and all.
+  const clash = x.contacts.get(name);
+  if (clash !== undefined && clash.uid !== uid) {
+    x.renderer.error("E510", name);
+    return;
+  }
   const existing = findContactByUid(x, uid);
   const contact = normalizeContact({
     uid,
@@ -37,23 +44,34 @@ export async function doAdd(
     ik: existing?.ik ?? null,
     verified: existing?.verified,
     keyChangeBlocked: existing?.keyChangeBlocked,
+    // Carried over, or a re-add would quietly switch disappearing messages off
+    // for both sides on the next send.
+    timerSeconds: existing?.timerSeconds,
     favourite: existing?.favourite,
   });
   if (existing !== null) {
     x.contacts.delete(existing.alias);
   }
   x.contacts.set(name, contact);
+  if (x.active?.uid === uid) {
+    // Re-adding the focused contact under a new alias renames the open chat.
+    x.active = contact;
+    x.shell.setPrompt(`[${name}] > `);
+    refreshChatContext(x);
+  }
 
   const pending = await x.store.getJson<PendingRequest>(`pending/${uid}`);
   if (pending !== null) {
     // Accepting a held first-contact message: promote its session
     // and show the message that was queued behind the request line.
-    await x.store.putJson(`session/${uid}`, pending.session);
+    await x.withSessionLock(() => x.store.putJson(`session/${uid}`, pending.session));
     // Shown under the sender's clock where they gave one (already clamped when
     // the request was held), while the disappearing timer still counts from
     // when this device got it.
     const at = { ts: pending.sentAt ?? pending.receivedAt, receivedAt: pending.receivedAt };
-    await recordMessage(x, uid, "in", pending.text, at, pending.mid ?? null);
+    if (pending.text !== null) {
+      await recordMessage(x, uid, "in", pending.text, at, pending.mid ?? null);
+    }
     await x.store.deleteKey(`pending/${uid}`);
     x.contacts.set(name, pinKey(x, contact, pending.senderIk));
     await saveContacts(x);
@@ -61,7 +79,9 @@ export async function doAdd(
     x.renderer.event("success", `Added contact ${name} (${formatUid(uid)}).`);
     // The same instant recordMessage just stored it under, so the held line and
     // the one a later view rebuild prints agree.
-    x.renderer.peerMessage(name, pending.text, at.ts);
+    if (pending.text !== null) {
+      x.renderer.peerMessage(name, pending.text, at.ts);
+    }
     if (pending.session.reducedFs) {
       x.renderer.event(
         "warning",
@@ -71,6 +91,7 @@ export async function doAdd(
     return;
   }
   await saveContacts(x);
+  await refreshEmblemState(x); // a group member may just have become reachable
   x.renderer.event(
     "success",
     `Added contact ${name} (${formatUid(uid)}). The alias is local only.`,
@@ -143,7 +164,7 @@ export async function doRemove(
   await forgetContact(x, contact, purge);
   await saveContacts(x);
   if (x.active?.uid === contact.uid) {
-    goHomeAfterRemoval(x);
+    focusHome(x, true); // the conversation on screen no longer exists
   } else if (x.previousView?.kind === "chat" && x.previousView.uid === contact.uid) {
     x.previousView = null; // the remembered screen is gone
   }
@@ -176,7 +197,7 @@ async function removeAllContacts(x: ExecutorInternals, purge: boolean): Promise<
   x.contacts.clear();
   x.unread.clear();
   await saveContacts(x);
-  goHomeAfterRemoval(x);
+  focusHome(x, true); // every conversation it could have shown is gone
   await refreshEmblemState(x);
   x.renderer.event("success", `Removed all ${count} contact(s)${suffix}.`);
   await warnStaleGroupMemberships(x, removed);
@@ -190,7 +211,9 @@ async function forgetContact(
   contact: Contact,
   purge: boolean,
 ): Promise<void> {
-  await x.store.deleteKey(`session/${contact.uid}`);
+  // Under the session lock, so a receive already decrypting with this session
+  // cannot write it back after the deletion and resurrect it.
+  await x.withSessionLock(() => x.store.deleteKey(`session/${contact.uid}`));
   await x.store.deleteKey(`pending/${contact.uid}`);
   x.unread.delete(contact.uid);
   if (purge) {
@@ -233,16 +256,6 @@ async function warnStaleGroupMemberships(
   );
 }
 
-/** Return to the home dashboard after the focused (or every) contact was
- * removed: the conversation it showed no longer exists. */
-function goHomeAfterRemoval(x: ExecutorInternals): void {
-  x.active = null;
-  x.previousView = null;
-  x.shell.setPrompt("> ");
-  refreshChatContext(x);
-  x.enqueueRender(() => renderHome(x));
-}
-
 /** `/favourite <alias|uid> [off]`: pin a contact to the top of every listing,
  * or unpin it. Purely a local sort preference - it lives in the encrypted
  * contact record beside the alias, is never transmitted, and the contact is
@@ -273,9 +286,9 @@ export async function doFavourite(
   x.contacts.set(contact.alias, { ...contact, favourite: on });
   await saveContacts(x);
   // The home dashboard is the listing this reorders; refresh it if it is what
-  // the transcript is showing.
-  if (x.active === null) {
-    x.enqueueRender(() => renderHome(x));
+  // the transcript is showing (not a one-to-one chat, and not a group either).
+  if (x.active === null && x.activeGroup === null) {
+    x.enqueueRender((stale) => renderHome(x, stale));
   }
   x.renderer.event(
     "success",

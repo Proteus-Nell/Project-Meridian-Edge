@@ -11,6 +11,9 @@ Scope:
     client/vite.config.ts                  (the page-level CSP, cross-checked)
   - deploy/nginx.conf, deploy/Caddyfile    (the request-body cap, checked against
                                             the largest valid request)
+  - client/src/crypto/constants.ts,
+    server/app/constants.py                (protocol constants defined on both
+                                            sides, which must agree)
 
 Out of scope by design: the top-level bench/ AND client/src/bench/. Both hold
 the classical baselines (X25519, Ed25519) that exist only as the B1/B2
@@ -20,6 +23,7 @@ client/src/bench/ so Vite/tsc/vitest see it, but it is not application code.
 
 from __future__ import annotations
 
+import ast
 import re
 import runpy
 import sys
@@ -29,15 +33,17 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Classical asymmetric crypto is banned from application code paths: this
 # project's asymmetric primitives are ML-KEM-768 and ML-DSA-65 only.
+# Case-insensitive, and prefixes rather than whole words where an API spells
+# the name into something longer: Python's `rsa` module, `SECP256R1`, WebCrypto's
+# "RSASSA-PKCS1-v1_5" and "RSA-OAEP", and the 448-bit curves.
 CLASSICAL_CRYPTO: list[str] = [
-    r"\bRSA\b",
-    r"\bECDH\b",
-    r"\bECDSA\b",
-    r"\b[Xx]25519\b",
-    r"\b[Ee]d25519\b",
-    r"\bsecp256",
-    r"\bP-?256\b",
-    r"\bP-?384\b",
+    r"(?i)\bRSA",
+    r"(?i)\bECDH",
+    r"(?i)\bECDSA",
+    r"(?i)\bX(?:25519|448)\b",
+    r"(?i)\bEd(?:25519|448)\b",
+    r"(?i)\bsecp\d+",
+    r"(?i)\bP-?(?:256|384|521)\b",
     r"@noble/curves",
     r"\btweetnacl\b",
 ]
@@ -53,6 +59,10 @@ CLIENT_FORBIDDEN: list[str] = [
     r"\bMath\.random\b",
     r"\bdocument\.write\b",
     r"\blocalStorage\b",
+    r"\bsessionStorage\b",
+    r"\binsertAdjacentHTML\b",
+    # Function("...") builds code exactly like new Function(...) does.
+    r"(?<![\w.$])Function\s*\(",
 ]
 
 # Server: no dynamic code, no pickle, no weak randomness, no f-string SQL.
@@ -63,7 +73,10 @@ SERVER_FORBIDDEN: list[str] = [
     r"^\s*import random\b",
     r"^\s*from random import\b",
     r"\.execute(?:many)?\(\s*f[\"']",
-    r"f[\"'][^\"'\n]*\b(SELECT|INSERT|UPDATE|DELETE|DROP)\b",
+    # SQL keywords in either case, but only in statement position (followed by
+    # what a statement continues with), so prose like f"failed to delete" in a
+    # log line is not mistaken for a query.
+    r"(?i)f[\"'][^\"'\n]*\b(?:SELECT\s+\S|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE)",
 ]
 
 
@@ -86,10 +99,16 @@ CSP_SOURCES: tuple[str, ...] = (
 CSP_HOST_DIRECTIVE = "connect-src"
 
 
+def _strip_comments(text: str, suffix: str) -> str:
+    """Drop whole-line comments, so a commented-out CSP is never the one checked."""
+    marker = "//" if suffix == ".ts" else "#"
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(marker))
+
+
 def extract_csp(path: Path) -> str | None:
     """Pull the page-level CSP out of an edge config, or out of the Vite config's
     PRODUCTION_CSP array. Returns None when the file carries no CSP at all."""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = _strip_comments(path.read_text(encoding="utf-8", errors="replace"), path.suffix)
     if path.suffix == ".ts":
         block = re.search(r"const PRODUCTION_CSP\s*=\s*\[(.*?)\]\s*\.join", text, re.DOTALL)
         if block is None:
@@ -107,13 +126,30 @@ def extract_csp(path: Path) -> str | None:
 
 
 def parse_directives(csp: str) -> dict[str, str]:
-    """`default-src 'self'; style-src 'self'` -> {default-src: 'self', ...}."""
+    """`default-src 'self'; style-src 'self'` -> {default-src: 'self', ...}.
+
+    A directive named twice is kept as the marker "<duplicate>": browsers obey
+    only the first copy, so a second one is a policy that does not say what it
+    reads as, and it must not quietly compare equal to anything.
+    """
     directives: dict[str, str] = {}
     for part in csp.split(";"):
         words = part.split()
         if words:
-            directives[words[0]] = " ".join(words[1:])
+            name = words[0].lower()
+            directives[name] = "<duplicate>" if name in directives else " ".join(words[1:])
     return directives
+
+
+def _connect_src_problems(value: str) -> list[str]:
+    """connect-src may hold 'self' and explicit ws/wss origins only: no
+    wildcard, no bare scheme, nothing that widens where the page can talk to."""
+    tokens = value.split()
+    problems = [] if tokens[:1] == ["'self'"] else ["must start with 'self'"]
+    for token in tokens[1:]:
+        if "*" in token or not re.fullmatch(r"wss?://[^\s/]+", token):
+            problems.append(f"source {token!r} is not an explicit ws/wss origin")
+    return problems
 
 
 def check_csp() -> list[str]:
@@ -140,10 +176,13 @@ def check_csp() -> list[str]:
                         f"but {baseline_rel} has {baseline.get(name)!r}"
                     )
         host = directives.get(CSP_HOST_DIRECTIVE)
-        if host is None or not host.startswith("'self'"):
-            findings.append(
-                f"{rel}: CSP {CSP_HOST_DIRECTIVE} must start with 'self', got {host!r}"
-            )
+        if host is None:
+            findings.append(f"{rel}: CSP has no {CSP_HOST_DIRECTIVE}")
+            continue
+        findings.extend(
+            f"{rel}: CSP {CSP_HOST_DIRECTIVE} {problem}, got {host!r}"
+            for problem in _connect_src_problems(host)
+        )
     return findings
 
 
@@ -204,6 +243,126 @@ def check_body_caps() -> list[str]:
     return findings
 
 
+# The protocol constants live twice, once per language, and nothing kept the two
+# in step: the server's ACK_MAX_IDS had no client twin at all, so the client
+# acked a whole inbox in one request the server refused. Every name defined on
+# both sides must now carry one value, and the names below must exist on both
+# (so a parse that silently found nothing cannot pass for agreement).
+CLIENT_CONSTANTS = "client/src/crypto/constants.ts"
+SERVER_CONSTANTS = "server/app/constants.py"
+MIRRORED_CONSTANTS: tuple[str, ...] = (
+    "PROTOCOL_VERSION",
+    "KDF_INFO_KX",
+    "KDF_INFO_RK",
+    "KDF_INFO_CK",
+    "KDF_INFO_HDR",
+    "ARGON2ID_MEM_KIB",
+    "ARGON2ID_ITERATIONS",
+    "ARGON2ID_PARALLELISM",
+    "UID_BYTES",
+    "UID_CHARS",
+    "CROCKFORD_ALPHABET",
+    "ML_DSA_65_PUBKEY_BYTES",
+    "ML_DSA_65_SIG_BYTES",
+    "ML_KEM_768_PUBKEY_BYTES",
+    "ML_KEM_768_CT_BYTES",
+    "MAX_PAYLOAD_BYTES",
+    "ACK_MAX_IDS",
+    "RECOVERY_CODE_CHARS",
+    "NONCE_BYTES",
+    "OPK_BATCH_MAX",
+    "OPK_LOW_WATERMARK",
+)
+
+_TS_CONST = re.compile(r"^export const (\w+)(?:\s*:\s*[^=]+)?\s*=\s*([^;]+);", re.MULTILINE)
+_ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv)
+
+
+def _literal_value(expr: str) -> int | float | str:
+    """
+    Evaluate a constant initializer made only of literals and arithmetic.
+
+    TypeScript and Python agree on the syntax of these (numbers, quoted strings,
+    + - * /), so the initializer is parsed as a Python expression and walked by
+    hand rather than executed.
+
+    Args:
+        expr (str): The initializer text, e.g. "10 * 60 * 1000".
+
+    Returns:
+        int | float | str: Its value.
+
+    Raises:
+        ValueError: If it is anything else (an array, a call, another name).
+        TypeError: If it does arithmetic on a string.
+    """
+
+    def walk(node: ast.expr) -> int | float | str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str)):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, _ARITHMETIC):
+            left, right = walk(node.left), walk(node.right)
+            if isinstance(left, str) or isinstance(right, str):
+                raise TypeError("string arithmetic")
+            op = node.op
+            if isinstance(op, ast.Add):
+                return left + right
+            if isinstance(op, ast.Sub):
+                return left - right
+            if isinstance(op, ast.Mult):
+                return left * right
+            if isinstance(op, ast.Div):
+                return left / right
+            return left // right
+        raise ValueError(f"not a literal: {ast.dump(node)}")
+
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError as err:
+        raise ValueError(str(err)) from None
+    return walk(tree.body)
+
+
+def client_constants() -> dict[str, int | float | str]:
+    """Every literal-valued `export const` in the client's constants module."""
+    text = (ROOT / CLIENT_CONSTANTS).read_text(encoding="utf-8", errors="replace")
+    values: dict[str, int | float | str] = {}
+    for name, expr in _TS_CONST.findall(text):
+        try:
+            values[name] = _literal_value(expr)
+        except (ValueError, TypeError):
+            continue  # arrays, template literals: not part of the shared surface
+    return values
+
+
+def check_constant_parity() -> tuple[list[str], int]:
+    """
+    Compare the client's and the server's protocol constants.
+
+    Returns:
+        tuple[list[str], int]: findings, and how many shared names were compared.
+    """
+    client = client_constants()
+    server = {
+        name: value
+        for name, value in runpy.run_path(str(ROOT / SERVER_CONSTANTS)).items()
+        if name.isupper() and isinstance(value, (int, float, str))
+    }
+    findings = [
+        f"{rel}: mirrored constant {name} is missing"
+        for rel, values in ((CLIENT_CONSTANTS, client), (SERVER_CONSTANTS, server))
+        for name in MIRRORED_CONSTANTS
+        if name not in values
+    ]
+    shared = sorted(set(client) & set(server))
+    findings += [
+        f"constant {name} differs: client {client[name]!r}, server {server[name]!r}"
+        for name in shared
+        if client[name] != server[name]
+    ]
+    return findings, len(shared)
+
+
 def scan(files: list[Path], patterns: list[str]) -> list[str]:
     compiled = [re.compile(p, re.MULTILINE) for p in patterns]
     findings: list[str] = []
@@ -224,9 +383,9 @@ def main() -> int:
     client_files = [
         p for p in sorted(src_root.rglob("*.ts")) if p.relative_to(src_root).parts[0] != "bench"
     ]
-    client_html = ROOT / "client" / "index.html"
-    if client_html.exists():
-        client_files.append(client_html)
+    for page in (ROOT / "client" / "index.html", ROOT / "client" / "public" / "404.html"):
+        if page.exists():
+            client_files.append(page)
     server_files = sorted((ROOT / "server" / "app").rglob("*.py"))
 
     findings: list[str] = []
@@ -235,6 +394,8 @@ def main() -> int:
     findings += scan(server_files, SERVER_FORBIDDEN)
     findings += check_csp()
     findings += check_body_caps()
+    parity, shared = check_constant_parity()
+    findings += parity
 
     if findings:
         print(f"AUDIT FAILED: {len(findings)} finding(s)")
@@ -242,7 +403,7 @@ def main() -> int:
             print(f"  {finding}")
         return 1
     print(
-        f"audit clean: {len(client_files)} client file(s), "
+        f"audit clean: {shared} shared constant(s) agree, {len(client_files)} client file(s), "
         f"{len(server_files)} server file(s) scanned, "
         f"{len(CSP_SOURCES)} CSP source(s) agree, "
         f"edge body caps admit the largest valid request ({largest_valid_body()} bytes)"

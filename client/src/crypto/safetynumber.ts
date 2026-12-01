@@ -51,7 +51,11 @@ export function computeSafetyNumber(
   peerIk: Uint8Array,
   peerUid: string,
 ): SafetyNumber {
-  const mineFirst = compareBytes(myIk, peerIk) <= 0;
+  // Equal keys (two accounts registered with one key) would otherwise put each
+  // side first on its own device and give them different numbers; the UIDs
+  // break the tie identically on both.
+  const cmp = compareBytes(myIk, peerIk);
+  const mineFirst = cmp < 0 || (cmp === 0 && myUid <= peerUid);
   const ikMin = mineFirst ? myIk : peerIk;
   const ikMax = mineFirst ? peerIk : myIk;
   const uidMin = mineFirst ? myUid : peerUid;

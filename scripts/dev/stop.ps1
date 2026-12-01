@@ -16,8 +16,11 @@ function Stop-Port([int]$Port, [string]$Label) {
     foreach ($processId in $listenerPids) {
         try {
             $proc = Get-Process -Id $processId -ErrorAction Stop
-            Stop-Process -Id $processId -Force -ErrorAction Stop
-            Write-Host "$Label (port $Port): stopped $($proc.ProcessName) (PID $processId)." -ForegroundColor Green
+            # The whole tree: `uvicorn --reload` serves from a child process that
+            # keeps the port's handle open if only the reloader parent dies.
+            & taskkill /PID $processId /T /F | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "taskkill exited with $LASTEXITCODE" }
+            Write-Host "$Label (port $Port): stopped $($proc.ProcessName) (PID $processId) and its children." -ForegroundColor Green
         } catch {
             Write-Host "$Label (port $Port): could not stop PID $processId - $($_.Exception.Message)" -ForegroundColor Yellow
         }

@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import functools
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
+import anyio.from_thread
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sqlalchemy import delete, select
+from sqlalchemy import CursorResult, delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.websockets import WebSocketDisconnected, WebSocketState
 
 from .auth import authenticate_token
 from .constants import (
@@ -27,8 +31,10 @@ from .constants import (
     WS_FRAME_RATE_WINDOW_SECONDS,
     WS_MAX_FRAME_BYTES,
 )
+from .deps import client_ip
 from .models import QueuedMessage, SessionToken
 from .security import hash_token, new_session_token
+from .security_log import record_security_event
 
 router = APIRouter()
 
@@ -38,6 +44,10 @@ WS_CLOSE_AUTH_FAILED = 4401
 WS_CLOSE_PROTOCOL = 4400
 WS_CLOSE_RATE_LIMITED = 4429
 WS_CLOSE_IDLE = 4408
+
+# Largest queue id an ack may name. Ids are a 32-bit INTEGER primary key on
+# Postgres, and anything past it would only reach the driver as an overflow.
+_MAX_MESSAGE_ID = 2**31 - 1
 
 
 class _FrameBudget:
@@ -64,31 +74,106 @@ class _FrameBudget:
 
 
 class WsHub:
-    """Live connections per user id. Single-event-loop; no locking needed."""
+    """Live connections per user id, each tagged with the id of the session
+    token it authenticated as, so a sign-out can find the sockets it ended.
+    Lives on the event loop; handlers running in the threadpool reach it
+    through close_sessions_from_thread."""
 
     def __init__(self) -> None:
-        self._connections: dict[int, set[WebSocket]] = {}
+        self._connections: dict[int, dict[WebSocket, int]] = {}
 
-    def register(self, user_id: int, ws: WebSocket) -> None:
-        self._connections.setdefault(user_id, set()).add(ws)
+    def register(self, user_id: int, ws: WebSocket, token_id: int) -> None:
+        self._connections.setdefault(user_id, {})[ws] = token_id
 
     def unregister(self, user_id: int, ws: WebSocket) -> None:
         conns = self._connections.get(user_id)
         if conns is not None:
-            conns.discard(ws)
+            conns.pop(ws, None)
             if not conns:
                 del self._connections[user_id]
 
     async def push(self, user_id: int, payload: dict[str, object]) -> None:
-        for ws in list(self._connections.get(user_id, ())):
+        for ws in list(self._connections.get(user_id, {})):
             try:
                 await ws.send_json(payload)
             except Exception:
                 self.unregister(user_id, ws)
 
+    async def close_sessions(
+        self, user_id: int, *, only: int | None = None, keep: int | None = None
+    ) -> None:
+        """Close a user's live sockets with the auth-failed code.
+
+        Args:
+            user_id (int): Account whose sockets are closed.
+            only (int | None, optional): Close only the socket bound to this
+                session token id. Defaults to None (every socket).
+            keep (int | None, optional): Spare the socket bound to this session
+                token id. Defaults to None (spare none).
+        """
+        for ws, token_id in list(self._connections.get(user_id, {}).items()):
+            if (only is not None and token_id != only) or (keep is not None and token_id == keep):
+                continue
+            self.unregister(user_id, ws)
+            await _close(ws, WS_CLOSE_AUTH_FAILED)
+
+
+def close_sessions_from_thread(
+    hub: WsHub, user_id: int, *, only: int | None = None, keep: int | None = None
+) -> None:
+    """Close live sockets from a synchronous route running in the threadpool.
+
+    A revoked session must not keep its socket: the heartbeat ping means it
+    would never idle out, so it would go on receiving pushes and acking (that
+    is, deleting) queued messages long after the sign-out that ended it.
+
+    Args:
+        hub (WsHub): The app's socket registry.
+        user_id (int): Account whose sockets are closed.
+        only (int | None, optional): See WsHub.close_sessions. Defaults to None.
+        keep (int | None, optional): See WsHub.close_sessions. Defaults to None.
+    """
+    anyio.from_thread.run(functools.partial(hub.close_sessions, user_id, only=only, keep=keep))
+
+
+async def _close(websocket: WebSocket, code: int) -> None:
+    """Close a socket unless something already did; a second close would raise."""
+    if websocket.application_state != WebSocketState.CONNECTED:
+        return
+    with contextlib.suppress(WebSocketDisconnect, WebSocketDisconnected):
+        await websocket.close(code=code)
+
+
+async def _receive_text(websocket: WebSocket) -> str | None:
+    """Next frame as text, or None for a binary frame (never valid here).
+
+    Raises:
+        WebSocketDisconnect: If the client went away.
+    """
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+    text = message.get("text")
+    return text if isinstance(text, str) else None
+
+
+
+def _session_live(maker: sessionmaker[Session], token_id: int) -> bool:
+    """True while the socket's session token still exists and is unrevoked.
+
+    Checked on every inbound frame, so a sign-out handled by another worker
+    process (which cannot reach this one's hub) still ends the socket on its
+    next heartbeat at the latest, and never lets it ack first.
+    """
+    with maker() as db:
+        row = db.get(SessionToken, token_id)
+        return row is not None and not row.revoked
+
 
 def _parse_frame(raw: str) -> dict[str, Any] | None:
-    if len(raw) > WS_MAX_FRAME_BYTES:
+    # The cap is in bytes: a code point can take four of them in UTF-8, so
+    # counting characters would admit frames up to four times the limit.
+    if len(raw) > WS_MAX_FRAME_BYTES or len(raw.encode("utf-8")) > WS_MAX_FRAME_BYTES:
         return None
     try:
         parsed: Any = json.loads(raw)
@@ -110,56 +195,95 @@ async def ws_endpoint(websocket: WebSocket) -> None:
     if allowed_origins is not None:
         origin = websocket.headers.get("origin", "")
         if origin not in allowed_origins:
-            await websocket.close(code=WS_CLOSE_BAD_ORIGIN)
+            record_security_event(
+                "origin_rejected", endpoint="/v1/ws", client_ip=client_ip(websocket)
+            )
+            await _close(websocket, WS_CLOSE_BAD_ORIGIN)
             return
     maker: sessionmaker[Session] = websocket.app.state.sessionmaker
     clock = websocket.app.state.clock
 
     try:
-        raw = await asyncio.wait_for(websocket.receive_text(), timeout=WS_AUTH_TIMEOUT_SECONDS)
+        raw = await asyncio.wait_for(_receive_text(websocket), timeout=WS_AUTH_TIMEOUT_SECONDS)
     except (TimeoutError, WebSocketDisconnect):
-        await websocket.close(code=WS_CLOSE_AUTH_FAILED)
+        await _close(websocket, WS_CLOSE_AUTH_FAILED)
         return
-    frame = _parse_frame(raw)
+    frame = None if raw is None else _parse_frame(raw)
     token = frame.get("token") if frame is not None and frame.get("type") == "auth" else None
     if not isinstance(token, str):
-        await websocket.close(code=WS_CLOSE_AUTH_FAILED)
+        await _close(websocket, WS_CLOSE_AUTH_FAILED)
         return
 
     now: float = clock()
     with maker() as db:
         row = authenticate_token(db, token, now)
-        if row is None:
+        retired = (
+            None
+            if row is None
+            else cast(
+                "CursorResult[Any]",
+                db.execute(
+                    update(SessionToken)
+                    .where(SessionToken.id == row.id, SessionToken.revoked.is_(False))
+                    .values(revoked=True)
+                ),
+            )
+        )
+        if row is None or retired is None or retired.rowcount != 1:
+            # Unknown, revoked or expired - or retired a moment ago by a racing
+            # connect or a sign-out. Only the connect whose conditional UPDATE
+            # flips `revoked` may mint the successor, so one token can never
+            # fork into two live sessions or outlive its own logout.
             db.commit()
-            await websocket.close(code=WS_CLOSE_AUTH_FAILED)
+            record_security_event(
+                "auth_failure",
+                endpoint="/v1/ws",
+                client_ip=client_ip(websocket),
+                reason="invalid_token",
+            )
+            await _close(websocket, WS_CLOSE_AUTH_FAILED)
             return
         user_id = row.user_id
-        # Token rotation on every WS connect: the presented token is
-        # retired and a fresh one is issued over the socket.
-        row.revoked = True
+        # Token rotation on every WS connect: the presented token is retired
+        # and a fresh one is issued over the socket. It continues the same
+        # login, so it keeps that login's age (rows predating the column read
+        # 0.0, and fall back to now).
         rotated = new_session_token()
-        db.add(SessionToken(token_hash=hash_token(rotated), user_id=user_id, last_used=now))
+        successor = SessionToken(
+            token_hash=hash_token(rotated),
+            user_id=user_id,
+            created_at=row.created_at or now,
+            last_used=now,
+        )
+        db.add(successor)
+        db.flush()
+        token_id = successor.id
         db.commit()
 
-    await websocket.send_json({"type": "token", "token": rotated})
-
     hub = websocket.app.state.ws_hub
-    hub.register(user_id, websocket)
     budget = _FrameBudget(clock)
     try:
+        await websocket.send_json({"type": "token", "token": rotated})
+        hub.register(user_id, websocket, token_id)
         await _push_pending(websocket, maker, user_id, clock())
         while True:
             try:
-                raw = await asyncio.wait_for(websocket.receive_text(), timeout=idle_timeout)
+                raw = await asyncio.wait_for(_receive_text(websocket), timeout=idle_timeout)
             except TimeoutError:
-                await websocket.close(code=WS_CLOSE_IDLE)
+                await _close(websocket, WS_CLOSE_IDLE)
                 return
             if not budget.allow():
-                await websocket.close(code=WS_CLOSE_RATE_LIMITED)
+                record_security_event(
+                    "rate_limit_exceeded", endpoint="/v1/ws", client_ip=client_ip(websocket)
+                )
+                await _close(websocket, WS_CLOSE_RATE_LIMITED)
                 return
-            frame = _parse_frame(raw)
+            if not _session_live(maker, token_id):
+                await _close(websocket, WS_CLOSE_AUTH_FAILED)
+                return
+            frame = None if raw is None else _parse_frame(raw)
             if frame is None:
-                await websocket.close(code=WS_CLOSE_PROTOCOL)
+                await _close(websocket, WS_CLOSE_PROTOCOL)
                 return
             kind = frame.get("type")
             if kind == "ping":
@@ -167,16 +291,24 @@ async def ws_endpoint(websocket: WebSocket) -> None:
             elif kind == "ack":
                 ids = frame.get("ids")
                 if isinstance(ids, list) and 0 < len(ids) <= ACK_MAX_IDS:
-                    int_ids = [i for i in ids if isinstance(i, int)]
-                    with maker() as db:
-                        db.execute(
-                            delete(QueuedMessage).where(
-                                QueuedMessage.id.in_(int_ids),
-                                QueuedMessage.recipient_user_id == user_id,
+                    # bool is an int subclass, so `true` would otherwise ack id 1.
+                    int_ids = [
+                        i
+                        for i in ids
+                        if isinstance(i, int)
+                        and not isinstance(i, bool)
+                        and 1 <= i <= _MAX_MESSAGE_ID
+                    ]
+                    if int_ids:
+                        with maker() as db:
+                            db.execute(
+                                delete(QueuedMessage).where(
+                                    QueuedMessage.id.in_(int_ids),
+                                    QueuedMessage.recipient_user_id == user_id,
+                                )
                             )
-                        )
-                        db.commit()
-    except WebSocketDisconnect:
+                            db.commit()
+    except (WebSocketDisconnect, WebSocketDisconnected):
         pass
     finally:
         hub.unregister(user_id, websocket)

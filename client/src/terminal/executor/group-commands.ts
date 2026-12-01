@@ -13,7 +13,13 @@
 
 import { formatUid, normalizeUid } from "../parser";
 import { doAdd } from "./contacts";
-import { currentViewRef, findContactByUid, resolveContact } from "./context";
+import {
+  currentViewRef,
+  findContactByUid,
+  refreshChatContext,
+  refreshEmblemState,
+  resolveContact,
+} from "./context";
 import type { ExecutorInternals } from "./context";
 import {
   GROUP_MSG_PREFIX,
@@ -28,13 +34,25 @@ import type { Group } from "./groups";
 import { fanOutToGroup, recordGroupMessage, sentInstant } from "./messaging";
 import { MAX_GROUP_MEMBERS, isGroupName } from "./payload";
 import type { StoredGroupMessage } from "./records";
-import { renderGroupConversation, renderHome } from "./views";
+import { focusHome, renderGroupConversation } from "./views";
 
 /** Resolve a group by name, reporting the failure. */
 async function requireGroup(x: ExecutorInternals, name: string): Promise<Group | null> {
   const group = await findGroupByName(x, name);
   if (group === null) {
     x.renderer.error("E514", name);
+    return null;
+  }
+  return group;
+}
+
+/** Resolve a group this device is still in. Membership changes announced from
+ * a group already left would reach people who no longer expect to hear from
+ * this device, and re-send a departure nobody needs twice. */
+async function requireActiveGroup(x: ExecutorInternals, name: string): Promise<Group | null> {
+  const group = await requireGroup(x, name);
+  if (group !== null && !group.active) {
+    x.renderer.event("warning", `You have left '${group.name}', so its membership cannot be changed from here.`);
     return null;
   }
   return group;
@@ -181,7 +199,7 @@ export async function doGroupAdd(
     x.renderer.error("E403");
     return;
   }
-  const group = await requireGroup(x, name);
+  const group = await requireActiveGroup(x, name);
   if (group === null) {
     return;
   }
@@ -235,13 +253,18 @@ export async function doGroupRemove(
     x.renderer.error("E403");
     return;
   }
-  const group = await requireGroup(x, name);
+  const group = await requireActiveGroup(x, name);
   if (group === null) {
     return;
   }
   const uid = normalizeUid(target) ?? resolveContact(x, target)?.uid ?? null;
   if (uid === null || !group.members.includes(uid)) {
     x.renderer.error("E519", target, group.name);
+    return;
+  }
+  if (uid === x.identity?.uid) {
+    // Removing yourself would keep the group "active" with you outside it.
+    x.renderer.event("warning", `To leave '${group.name}' yourself, run /group leave ${group.name}.`);
     return;
   }
   const label = findContactByUid(x, uid)?.alias ?? formatUid(uid);
@@ -256,6 +279,7 @@ export async function doGroupRemove(
   // the person removed learns it from the group rather than from silence.
   const result = await fanOutToGroup(x, updated, null, "remove", uid, group.members);
   reportFanOut(x, updated, result, "The removal notice");
+  await refreshEmblemState(x); // the removed member may have been the unreachable one
 }
 
 /** `/group leave <name>`: leave, telling the others. */
@@ -264,7 +288,7 @@ export async function doGroupLeave(x: ExecutorInternals, name: string): Promise<
     x.renderer.error("E403");
     return;
   }
-  const group = await requireGroup(x, name);
+  const group = await requireActiveGroup(x, name);
   if (group === null) {
     return;
   }
@@ -284,16 +308,14 @@ export async function doGroupLeave(x: ExecutorInternals, name: string): Promise<
   await saveGroup(x, updated);
   x.unread.delete(group.gid);
   if (x.activeGroup?.gid === group.gid) {
-    x.activeGroup = null;
-    x.shell.setPrompt("> ");
-    x.chrome.setChatContext(null);
-    x.enqueueRender(() => renderHome(x));
+    focusHome(x);
   }
   x.renderer.event(
     "success",
     `Left '${group.name}'. Its history stays on this device until you /group purge it.`,
   );
   reportFanOut(x, group, result, "The leave notice");
+  await refreshEmblemState(x); // a group left is history; its members no longer await anything
 }
 
 /** `/group open <name>`: focus a group conversation. */
@@ -314,11 +336,11 @@ export async function doGroupOpen(x: ExecutorInternals, name: string): Promise<v
   x.activeGroup = group;
   x.unread.delete(group.gid);
   x.shell.setPrompt(`[${group.name}] > `);
-  x.chrome.setChatContext(`[group: ${group.name} (${group.members.length} members)]`);
+  refreshChatContext(x);
   if (!group.active) {
     x.renderer.event("warning", `You have left '${group.name}'. This is history only.`);
   }
-  x.enqueueRender(() => renderGroupConversation(x, group));
+  x.enqueueRender((stale) => renderGroupConversation(x, group, stale));
 }
 
 /** `/group sync <name>`: add the group's members you have no contact entry for.
@@ -392,15 +414,13 @@ export async function doGroupPurge(x: ExecutorInternals, name: string): Promise<
   await x.store.deleteKey(`group/${group.gid}`);
   x.unread.delete(group.gid);
   if (x.activeGroup?.gid === group.gid) {
-    x.activeGroup = null;
-    x.shell.setPrompt("> ");
-    x.chrome.setChatContext(null);
-    x.enqueueRender(() => renderHome(x));
+    focusHome(x);
   }
   x.renderer.event(
     "success",
     `Deleted '${group.name}' and its ${keys.length} stored message(s) from this device. The others still have their copies.`,
   );
+  await refreshEmblemState(x);
 }
 
 /** Send typed text into the focused group. */

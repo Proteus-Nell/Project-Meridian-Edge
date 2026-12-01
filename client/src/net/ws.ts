@@ -2,6 +2,7 @@
 // connect; the server answers with a rotated session token and then
 // pushes queued + live envelopes. Acks go back over the socket.
 
+import { ACK_MAX_IDS } from "../crypto/constants";
 import { fromBase64 } from "../util/base64";
 
 export interface WsHandlers {
@@ -30,7 +31,14 @@ export class WsClient {
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const socket = new WebSocket(`${scheme}://${location.host}/v1/ws`);
     this.socket = socket;
+    // Every handler first checks that its socket is still the current one. A
+    // socket replaced by connect() or dropped by close() may still deliver a
+    // queued event, and acting on it would hand a dead session's token or
+    // envelopes to whoever is logged in now, or clear the NEW socket.
     socket.onopen = () => {
+      if (this.socket !== socket) {
+        return;
+      }
       socket.send(JSON.stringify({ type: "auth", token }));
       this.heartbeat = setInterval(() => {
         if (this.isConnected()) {
@@ -39,7 +47,7 @@ export class WsClient {
       }, HEARTBEAT_INTERVAL_MS);
     };
     socket.onmessage = (event: MessageEvent) => {
-      if (typeof event.data !== "string") {
+      if (this.socket !== socket || typeof event.data !== "string") {
         return;
       }
       let frame: unknown;
@@ -71,6 +79,9 @@ export class WsClient {
       }
     };
     socket.onclose = () => {
+      if (this.socket !== socket) {
+        return;
+      }
       const intentional = this.closing;
       this.stopHeartbeat();
       this.socket = null;
@@ -79,8 +90,11 @@ export class WsClient {
   }
 
   ack(ids: readonly number[]): void {
-    if (this.isConnected()) {
-      this.socket?.send(JSON.stringify({ type: "ack", ids }));
+    if (!this.isConnected()) {
+      return;
+    }
+    for (let i = 0; i < ids.length; i += ACK_MAX_IDS) {
+      this.socket?.send(JSON.stringify({ type: "ack", ids: ids.slice(i, i + ACK_MAX_IDS) }));
     }
   }
 

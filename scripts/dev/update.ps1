@@ -30,9 +30,12 @@ try {
 }
 
 Write-Head "client: npm ci"
+# $ErrorActionPreference does not stop on a native command's exit code (Windows
+# PowerShell 5.1), so every step checks $LASTEXITCODE itself, as rebuild.ps1 does.
 Push-Location $ClientDir
 try {
     npm ci
+    if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
 } finally {
     Pop-Location
 }
@@ -42,10 +45,13 @@ $venvDir = Join-Path $ServerDir ".venv"
 if (-not (Test-Path $venvDir)) {
     Write-Host "Creating server\.venv ..."
     python -m venv $venvDir
+    if ($LASTEXITCODE -ne 0) { throw "creating the virtualenv failed" }
 }
 $python = Join-Path $venvDir "Scripts\python.exe"
 & $python -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { throw "upgrading pip failed" }
 & $python -m pip install -r (Join-Path $ServerDir "requirements.txt") -r (Join-Path $ServerDir "requirements-dev.txt")
+if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 Write-Host ""
 Write-Host "Update complete. Start the servers with scripts\dev\start.ps1." -ForegroundColor Green

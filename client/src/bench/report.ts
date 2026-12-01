@@ -16,7 +16,11 @@ import type {
  * kept (0.5 -> "0.500"): they are significant digits, not padding. */
 function significant3(value: number): string {
   const rounded = Number(value.toPrecision(3));
-  const magnitude = Math.floor(Math.log10(rounded));
+  if (rounded === 0) {
+    return "0";
+  }
+  // abs: log10 of a negative is NaN, which would collapse the digits to none.
+  const magnitude = Math.floor(Math.log10(Math.abs(rounded)));
   return rounded.toFixed(Math.max(0, 2 - magnitude));
 }
 
@@ -30,7 +34,8 @@ export function formatMs(ms: number): string {
   if (ms === 0) {
     return "-";
   }
-  if (ms < 1) {
+  // Compared after rounding, so 0.9997 ms reads "1.00 ms" rather than "1000 us".
+  if (Math.abs(Number((ms * 1000).toPrecision(3))) < 1000) {
     return `${significant3(ms * 1000)} us`;
   }
   return `${significant3(ms)} ms`;
@@ -134,7 +139,8 @@ export const BREAKDOWN_NOTE =
   "Composition traced by hand from crypto/kx.ts, not instrumented - the fixture bundle carries " +
   "an OPK, so both ct2 paths run; an SPK-only handshake would drop one encaps and one decaps. " +
   "Predicted is the sum of per-op B1/B2 medians, and the median of a sum is not the sum of " +
-  "medians, so read it as an estimate. B1/B2 also batch 32 calls per sample where B4 times one, " +
+  "medians, so read it as an estimate. B1/B2 batch most rows (32 calls per sample for ML-KEM and " +
+  "ML-DSA verify; ML-DSA sign runs one per sample) where B4 times one call, " +
   "so their quantisation floors differ. The residual is everything the composition does not " +
   "name: SHA-512 transcript and prekey hashing, HKDF, XChaCha20-Poly1305, framing, allocation. " +
   "Line items are rounded for display while the totals come from the unrounded medians, so a " +
@@ -260,7 +266,8 @@ function runCountLine(result: LatencyResult | ProtocolResult): string {
       : `each timing a batch of ${count(only, "call")}, so ${count(result.samples * only, "call")} per row`;
   return (
     `median / p95 over ${count(result.samples, "sample")} per row (${perRow}), ` +
-    `after ${count(result.warmup, "discarded warm-up sample")}`
+    // Warm-up runs single calls, not batched samples.
+    `after ${count(result.warmup, "discarded warm-up call")}`
   );
 }
 

@@ -9,6 +9,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .headers import SECURITY_HEADERS
+
 # Codes we deliberately expose. Anything else collapses to request_failed.
 _KNOWN_CODES = frozenset(
     {"invalid_request", "rate_limited", "internal_error", "auth_failed", "queue_full"}
@@ -32,4 +34,8 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
-        return _response(500, "internal_error")
+        # Starlette runs this handler in ServerErrorMiddleware, outside the
+        # security-header middleware, so the headers have to be attached here.
+        return JSONResponse(
+            status_code=500, content={"error": "internal_error"}, headers=SECURITY_HEADERS
+        )

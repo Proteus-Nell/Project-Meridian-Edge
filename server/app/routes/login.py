@@ -23,28 +23,24 @@ authentication control. The ML-DSA signature is what actually authenticates.
 from __future__ import annotations
 
 import secrets
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import CursorResult, select, update
 from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
 from ..constants import NONCE_BYTES, NONCE_TTL_SECONDS
-from ..deps import get_session
+from ..deps import client_ip, enforce_rate_limit, get_session
 from ..models import LoginNonce, SessionToken, User
 from ..pqc import burn_verification_time, verify_mldsa65
-from ..rate_limit import TokenBucketLimiter
 from ..schemas import ChallengeRequest, ChallengeResponse, TokenResponse, VerifyRequest
 from ..security import hash_token, new_session_token
 from ..security_log import record_security_event
+from ..ws import WsHub, close_sessions_from_thread
 
 router = APIRouter(prefix="/v1")
 
-
-def _client_key(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
 
 
 def _origin(request: Request) -> str:
@@ -61,7 +57,7 @@ def _require_allowed_origin(request: Request) -> None:
     allowed: list[str] | None = request.app.state.allowed_origins
     if allowed is not None and _origin(request) not in allowed:
         record_security_event(
-            "origin_rejected", endpoint=request.url.path, client_ip=_client_key(request)
+            "origin_rejected", endpoint=request.url.path, client_ip=client_ip(request)
         )
         raise HTTPException(status_code=403, detail="forbidden_origin")
 
@@ -81,12 +77,7 @@ def challenge(
     # limiter (so it cannot burn a legitimate client's budget) and never
     # writes a nonce row.
     _require_allowed_origin(request)
-    limiter: TokenBucketLimiter = request.app.state.login_challenge_limiter
-    if not limiter.allow(_client_key(request)):
-        record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_key(request)
-        )
-        raise HTTPException(status_code=429, detail="rate_limited")
+    enforce_rate_limit(request, request.app.state.login_challenge_limiter, client_ip(request))
 
     now: float = request.app.state.clock()
     origin = _origin(request)
@@ -121,17 +112,29 @@ def verify(
         select(LoginNonce).where(LoginNonce.nonce == payload.nonce)
     ).scalar_one_or_none()
 
+    # Single-use regardless of outcome: a failed attempt burns the nonce. The
+    # burn is a conditional UPDATE so exactly one of two concurrent verifies
+    # of the same signed nonce can win it; a read-then-write would let both
+    # see it unconsumed and both mint a session.
+    burned = False
+    if row is not None and not row.consumed:
+        result = cast(
+            "CursorResult[Any]",
+            session.execute(
+                update(LoginNonce)
+                .where(LoginNonce.id == row.id, LoginNonce.consumed.is_(False))
+                .values(consumed=True)
+            ),
+        )
+        session.commit()
+        burned = result.rowcount == 1
     nonce_ok = (
         row is not None
-        and not row.consumed
+        and burned
         and now - row.issued_at <= NONCE_TTL_SECONDS
         and row.uid == payload.uid
         and row.origin == origin
     )
-    if row is not None and not row.consumed:
-        # Single-use regardless of outcome: a failed attempt burns the nonce.
-        row.consumed = True
-        session.commit()
 
     user = session.execute(
         select(User).where(User.uid == payload.uid)
@@ -144,7 +147,7 @@ def verify(
         record_security_event(
             "auth_failure",
             endpoint=request.url.path,
-            client_ip=_client_key(request),
+            client_ip=client_ip(request),
             reason="invalid_nonce_or_uid",
         )
         raise HTTPException(status_code=401, detail="auth_failed")
@@ -156,7 +159,7 @@ def verify(
         record_security_event(
             "signature_verification_failed",
             endpoint=request.url.path,
-            client_ip=_client_key(request),
+            client_ip=client_ip(request),
         )
         raise HTTPException(status_code=401, detail="auth_failed")
 
@@ -172,8 +175,13 @@ def verify(
 
 @router.post("/logout", status_code=204)
 def logout(
+    request: Request,
     session: Annotated[Session, Depends(get_session)],
     ctx: Annotated[AuthContext, Depends(require_auth)],
 ) -> None:
     ctx.session_token.revoked = True
     session.commit()
+    # The socket this token opened goes with it; it would otherwise stay up on
+    # its own heartbeat and keep receiving (and acking) the queue.
+    hub: WsHub = request.app.state.ws_hub
+    close_sessions_from_thread(hub, ctx.user.id, only=ctx.session_token.id)

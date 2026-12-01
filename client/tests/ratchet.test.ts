@@ -40,6 +40,7 @@ function snapshot(s: RatchetState): RatchetState {
     nhkr: s.nhkr === null ? null : s.nhkr.slice(),
     sendKemSk: s.sendKemSk === null ? null : s.sendKemSk.slice(),
     sendKemPk: s.sendKemPk === null ? null : s.sendKemPk.slice(),
+    staleKemSks: s.staleKemSks.map((sk) => sk.slice()),
     peerKemPk: s.peerKemPk === null ? null : s.peerKemPk.slice(),
     skipped: new Map([...s.skipped].map(([k, v]) => [k, v.slice()])),
   };

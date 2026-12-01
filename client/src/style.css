@@ -33,6 +33,12 @@
      would be half a setting. */
   --letter-spacing: 0px;
   --line-height: 1;
+
+  /* One command-line row at the current text metrics. xterm's cell is about
+     1.2x the font size times the line height; 1.45 leaves room for that
+     without ever fitting a second row, and at the defaults (15px, 1) it is the
+     24px the bar always had. */
+  --command-line-height: calc(var(--font-size) * var(--line-height) * 1.45 + 2px);
 }
 
 html,
@@ -246,6 +252,9 @@ body.is-tx .medallion-pulse {
   }
   body.is-tx .medallion-pulse {
     animation: none;
+  }
+  .status-event {
+    transition: none;
   }
 }
 
@@ -489,7 +498,7 @@ body.th-dock #divider {
 }
 
 #command-line {
-  height: 24px;
+  height: var(--command-line-height);
   min-width: 0;
 }
 
@@ -505,7 +514,7 @@ body.th-dock #divider {
   position: absolute;
   left: 10px;
   right: 10px;
-  bottom: 30px;
+  bottom: calc(var(--command-line-height) + 6px);
   display: none;
   flex-direction: column;
   max-height: 40vh;

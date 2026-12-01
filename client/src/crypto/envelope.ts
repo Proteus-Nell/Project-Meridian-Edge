@@ -11,6 +11,8 @@
 // decode() is total: malformed input returns null, never throws.
 
 import {
+  AEAD_NONCE_BYTES,
+  AEAD_TAG_BYTES,
   MAX_PAYLOAD_BYTES,
   ML_DSA_65_PUBKEY_BYTES,
   ML_DSA_65_SIG_BYTES,
@@ -33,9 +35,13 @@ export function envelopeType(bytes: Uint8Array): number | null {
 }
 
 const HASH_BYTES = 64;
-const AEAD_NONCE_BYTES = 24;
-const AEAD_TAG_BYTES = 16;
 const HEADER_BYTES = 3;
+
+function requireLength(field: Uint8Array, expected: number, name: string): void {
+  if (field.length !== expected) {
+    throw new Error(`${name} must be ${expected} bytes, got ${field.length}`);
+  }
+}
 
 export interface KxEnvelope {
   readonly spkHash: Uint8Array;
@@ -68,6 +74,19 @@ export function encodeKxEnvelope(envelope: KxEnvelope): Uint8Array {
   if (hasOpk !== (envelope.ct2 !== null)) {
     throw new Error("opkHash and ct2 must be present together");
   }
+  // Fixed-width fields are written back to back; a wrong-sized one would shift
+  // every later field instead of failing, so each is checked first.
+  requireLength(envelope.spkHash, HASH_BYTES, "spkHash");
+  if (envelope.opkHash !== null) {
+    requireLength(envelope.opkHash, HASH_BYTES, "opkHash");
+  }
+  requireLength(envelope.ikA, ML_DSA_65_PUBKEY_BYTES, "ikA");
+  requireLength(envelope.ct1, ML_KEM_768_CT_BYTES, "ct1");
+  if (envelope.ct2 !== null) {
+    requireLength(envelope.ct2, ML_KEM_768_CT_BYTES, "ct2");
+  }
+  requireLength(envelope.sig, ML_DSA_65_SIG_BYTES, "sig");
+  requireLength(envelope.nonce, AEAD_NONCE_BYTES, "nonce");
   const out = new Uint8Array(fixedLength(hasOpk, envelope.ciphertext.length));
   let offset = 0;
   const put = (bytes: Uint8Array): void => {
@@ -166,6 +185,12 @@ export interface MsgHeader {
 export function encodeMsgHeader(header: MsgHeader): Uint8Array {
   const hasPk = header.kemPk !== null;
   const hasCt = header.kemCt !== null;
+  if (header.kemPk !== null) {
+    requireLength(header.kemPk, ML_KEM_768_PUBKEY_BYTES, "kemPk");
+  }
+  if (header.kemCt !== null) {
+    requireLength(header.kemCt, ML_KEM_768_CT_BYTES, "kemCt");
+  }
   const out = new Uint8Array(
     MSG_HEADER_FIXED +
       (hasPk ? ML_KEM_768_PUBKEY_BYTES : 0) +

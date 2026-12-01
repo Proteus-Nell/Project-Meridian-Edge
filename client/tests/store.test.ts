@@ -460,3 +460,36 @@ describe("KeyStore", () => {
     expect(await store.listKeys("spk/")).toEqual(["spk/200"]);
   });
 });
+
+describe("KeyStore under concurrency (audit H4)", () => {
+  it("reports a lock that lands mid-read as a locked store", async () => {
+    const { store } = freshStore();
+    await store.create("correct horse battery", FAST);
+    await store.putBytes("identity", new Uint8Array([1, 2, 3]));
+    const pending = store.getBytes("identity");
+    store.lock(); // zeroes the DEK while the read is in flight
+    await expect(pending).rejects.toBeInstanceOf(StoreLockedError);
+  });
+
+  it("commits overlapping writes of one record in call order", async () => {
+    const { store } = freshStore();
+    await store.create("correct horse battery", FAST);
+    const writes = [];
+    for (let i = 0; i < 20; i += 1) {
+      writes.push(store.putJson("contacts", { version: i }));
+    }
+    await Promise.all(writes);
+    expect(await store.getJson("contacts")).toEqual({ version: 19 });
+  });
+
+  it("only resolves a wipe once the database is gone", async () => {
+    const { store, factory } = freshStore();
+    await store.create("correct horse battery", FAST);
+    await store.putBytes("identity", new Uint8Array([9]));
+    await store.wipe();
+    // Checked before anything reopens it: opening recreates an empty database.
+    const databases = await factory.databases();
+    expect(databases.some((d) => d.name === "meridian-edge-test")).toBe(false);
+    expect(await store.exists()).toBe(false);
+  });
+});

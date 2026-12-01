@@ -28,6 +28,7 @@ from ..constants import SESSION_IDLE_SECONDS
 from ..deps import get_session
 from ..models import SessionToken
 from ..schemas import LogoutOthersResponse, SessionInfo, SessionsResponse
+from ..ws import WsHub, close_sessions_from_thread
 
 router = APIRouter(prefix="/v1")
 
@@ -63,20 +64,30 @@ def list_sessions(
 
 @router.post("/logout/all")
 def logout_all(
+    request: Request,
     session: Annotated[Session, Depends(get_session)],
     ctx: Annotated[AuthContext, Depends(require_auth)],
 ) -> LogoutOthersResponse:
-    result = cast(
+    now: float = request.app.state.clock()
+    others = (
+        SessionToken.user_id == ctx.user.id,
+        SessionToken.id != ctx.session_token.id,
+        SessionToken.revoked.is_(False),
+    )
+    # Counted over the same rows GET /v1/sessions lists: an idle-expired row is
+    # already dead, so reporting it as signed out would claim devices the
+    # listing just said were not there.
+    live = cast(
         "CursorResult[Any]",
         session.execute(
             update(SessionToken)
-            .where(
-                SessionToken.user_id == ctx.user.id,
-                SessionToken.id != ctx.session_token.id,
-                SessionToken.revoked.is_(False),
-            )
+            .where(*others, SessionToken.last_used >= now - SESSION_IDLE_SECONDS)
             .values(revoked=True)
         ),
     )
+    # Expired rows are revoked too, uncounted, so nothing is left half-dead.
+    session.execute(update(SessionToken).where(*others).values(revoked=True))
     session.commit()
-    return LogoutOthersResponse(revoked=result.rowcount)
+    hub: WsHub = request.app.state.ws_hub
+    close_sessions_from_thread(hub, ctx.user.id, keep=ctx.session_token.id)
+    return LogoutOthersResponse(revoked=live.rowcount)

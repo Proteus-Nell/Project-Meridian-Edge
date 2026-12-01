@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from .constants import (
     ACK_MAX_IDS,
@@ -235,7 +236,7 @@ class SendMessageRequest(BaseModel):
     recipient_uid: str
     # Base64 KX envelope; opaque to the server. Length bounded here to cap
     # parse work, exact byte-size cap (64 KiB -> 413) enforced in the route.
-    envelope: str = Field(max_length=90000)
+    envelope: str = Field(min_length=1, max_length=90000)
 
     @field_validator("recipient_uid")
     @classmethod
@@ -249,9 +250,13 @@ class SendMessageRequest(BaseModel):
     @classmethod
     def _check_envelope(cls, value: str) -> str:
         try:
-            base64.b64decode(value, validate=True)
+            decoded = base64.b64decode(value, validate=True)
         except (binascii.Error, ValueError):
             raise ValueError("invalid encoding") from None
+        # An empty envelope is never a message, and it would cost the
+        # recipient's byte cap nothing, so rows of it could queue without bound.
+        if len(decoded) == 0:
+            raise ValueError("empty envelope")
         return value
 
     def decoded_envelope(self) -> bytes:
@@ -270,4 +275,8 @@ class MessagesResponse(BaseModel):
 class AckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    ids: list[int] = Field(min_length=1, max_length=ACK_MAX_IDS)
+    # Strict and bounded: a JSON true is not an id, and an id past the 32-bit
+    # primary key would only surface as a driver overflow (a 500).
+    ids: list[Annotated[StrictInt, Field(ge=1, le=2**31 - 1)]] = Field(
+        min_length=1, max_length=ACK_MAX_IDS
+    )

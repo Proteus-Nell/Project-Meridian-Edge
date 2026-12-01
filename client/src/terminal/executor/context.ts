@@ -149,8 +149,15 @@ export interface ExecutorInternals {
   ws: WsClient | null;
 
   /** Queue a cosmetic view rebuild on the render lane (never the command
-   * lane, so a redraw cannot block a typed message). */
-  enqueueRender(fn: () => Promise<void>): void;
+   * lane, so a redraw cannot block a typed message). `stale` turns true once
+   * the user has typed anything or the session was torn down since the rebuild
+   * was queued; a rebuild must check it after its reads and before it clears
+   * the screen, or it would wipe what was echoed meanwhile. */
+  enqueueRender(fn: (stale: () => boolean) => Promise<void>): void;
+  /** Run `fn` holding the one lock every read-modify-write of a ratchet
+   * session (`session/<uid>`) goes through, sends and receives alike. Must not
+   * be nested, and `fn` must not wait on the network. */
+  withSessionLock<T>(fn: () => Promise<T>): Promise<T>;
   /** Tear down the unlocked session: close WS, zeroize the identity secret,
    * lock the store, clear volatile view state. */
   lockLocal(): void;
@@ -313,7 +320,12 @@ export function isActiveConversation(x: ExecutorInternals, uid: string): boolean
  * call after any state change that could alter it. */
 export function refreshChatContext(x: ExecutorInternals): void {
   if (x.active === null) {
-    x.chrome.setChatContext(null);
+    // A focused group is a conversation too; its line must survive a refresh
+    // triggered by some one-to-one event (a timer, a rename, a verify).
+    const group = x.activeGroup;
+    x.chrome.setChatContext(
+      group === null ? null : `[group: ${group.name} (${group.members.length} members)]`,
+    );
     return;
   }
   const contact = findContactByUid(x, x.active.uid) ?? x.active;
@@ -348,6 +360,10 @@ export async function refreshEmblemState(x: ExecutorInternals): Promise<void> {
       // as much a thing awaiting the user's action as an unacked key change.
       const self = x.identity?.uid ?? null;
       for (const group of await loadGroups(x)) {
+        // A group this device left is history only; nothing there awaits anyone.
+        if (!group.active) {
+          continue;
+        }
         if (group.members.some((uid) => uid !== self && findContactByUid(x, uid) === null)) {
           alert = true;
           break;

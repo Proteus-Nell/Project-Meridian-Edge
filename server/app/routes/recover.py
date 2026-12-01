@@ -17,23 +17,22 @@ RECOVERY_CODE_COUNT Argon2id verifications (real rows first, dummy padding
 after), so response time reveals neither whether the UID exists nor how many
 codes remain.
 
-Known limitation, deliberately not engineered around: a WebSocket attached
-before the recovery keeps its connection until it disconnects or idles out.
-Its REST token is already dead, and any envelope pushed to it encapsulates
-to the new identity's prekeys, so it cannot read new traffic.
+Every WebSocket attached before the recovery is closed with it: its session
+token is gone, and a socket left up on its own heartbeat could otherwise go on
+acking (that is, deleting) messages queued for the new owner.
 """
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import delete, select
+from sqlalchemy import CursorResult, delete, select
 from sqlalchemy.orm import Session
 
 from .. import uid as uid_module
 from ..constants import RECOVERY_CODE_COUNT
-from ..deps import get_session
+from ..deps import client_ip, enforce_rate_limit, get_session
 from ..models import (
     OneTimePrekey,
     OpkBatch,
@@ -43,7 +42,6 @@ from ..models import (
     SignedPrekey,
     User,
 )
-from ..rate_limit import TokenBucketLimiter
 from ..schemas import RecoverRequest, RecoverResponse
 from ..security import (
     generate_recovery_codes,
@@ -51,6 +49,7 @@ from ..security import (
     verify_recovery_code,
 )
 from ..security_log import record_security_event
+from ..ws import WsHub, close_sessions_from_thread
 
 router = APIRouter(prefix="/v1")
 
@@ -67,10 +66,6 @@ def _get_dummy_hash() -> str:
     return _dummy_hash
 
 
-def _client_key(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
-
 
 @router.post("/recover")
 def recover(
@@ -78,12 +73,7 @@ def recover(
     request: Request,
     session: Annotated[Session, Depends(get_session)],
 ) -> RecoverResponse:
-    limiter: TokenBucketLimiter = request.app.state.recover_limiter
-    if not limiter.allow(_client_key(request)):
-        record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_key(request)
-        )
-        raise HTTPException(status_code=429, detail="rate_limited")
+    enforce_rate_limit(request, request.app.state.recover_limiter, client_ip(request))
 
     user = session.execute(
         select(User).where(User.uid == payload.uid)
@@ -110,13 +100,27 @@ def recover(
     for _ in range(max(0, RECOVERY_CODE_COUNT - len(rows))):
         verify_recovery_code(_get_dummy_hash(), payload.code)
 
-    if user is None or matched is None:
+    # Claim the matched code atomically before anything else changes. Two
+    # concurrent redemptions of one code both pass the verify loop above; only
+    # the one whose DELETE removes the row may go on to replace the identity,
+    # and the other fails exactly like a spent code.
+    claimed = (
+        user is not None
+        and matched is not None
+        and cast(
+            "CursorResult[Any]",
+            session.execute(delete(RecoveryCode).where(RecoveryCode.id == matched.id)),
+        ).rowcount
+        == 1
+    )
+    if user is None or matched is None or not claimed:
+        session.rollback()
         # Brute-forcing recovery codes is an attack on the account-takeover path;
         # logged coarsely (unknown UID and wrong code are indistinguishable).
         record_security_event(
             "auth_failure",
             endpoint=request.url.path,
-            client_ip=_client_key(request),
+            client_ip=client_ip(request),
             reason="invalid_recovery_code",
         )
         raise HTTPException(status_code=401, detail="auth_failed")
@@ -135,4 +139,6 @@ def recover(
         delete(QueuedMessage).where(QueuedMessage.recipient_user_id == user.id)
     )
     session.commit()
+    hub: WsHub = request.app.state.ws_hub
+    close_sessions_from_thread(hub, user.id)
     return RecoverResponse(uid=uid_module.format_uid(user.uid), recovery_codes=codes)

@@ -39,9 +39,10 @@ describe("wrapText", () => {
 
 describe("renderHelp", () => {
   it("fits every line inside the width it was given", () => {
-    for (const width of [32, 40, 56, 60, 72, 80, 100, 200]) {
+    for (const width of [32, 40, 56, 57, 58, 59, 60, 72, 80, 100, 200]) {
       for (const line of renderHelp(width)) {
-        expect(line.length, `width ${width}: ${line}`).toBeLessThanOrEqual(Math.max(width, 96));
+        // The layout caps at 96 columns, so the bound is the smaller of the two.
+        expect(line.length, `width ${width}: ${line}`).toBeLessThanOrEqual(Math.min(width, 96));
       }
     }
   });

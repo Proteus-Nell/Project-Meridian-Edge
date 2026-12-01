@@ -53,6 +53,52 @@ export type RotationSetting =
 export const THEME_ELEMENTS = ["emblem", "scanlines", "vignette", "dock"] as const;
 export type ThemeElement = (typeof THEME_ELEMENTS)[number];
 
+// The fixed first words of the multi-verb commands. Each list is the single
+// source for three readers that used to keep their own copies and drift apart:
+// the parser's error when the word is wrong, the autosuggest dropdown, and the
+// tests that assert every listed word actually parses. Order is the order the
+// dropdown offers them in.
+export const SETTINGS_SUBCOMMANDS = [
+  "rotation",
+  "notify",
+  "mask",
+  "theme",
+  "scheme",
+  "emblem",
+  "timestamps",
+  "color",
+  "trust",
+  "font",
+  "fontsize",
+  "spacing",
+  "a11y",
+] as const;
+export const GROUP_SUBCOMMANDS = [
+  "new",
+  "list",
+  "info",
+  "open",
+  "add",
+  "remove",
+  "leave",
+  "sync",
+  "purge",
+] as const;
+export const DURESS_SUBCOMMANDS = ["set", "off", "status"] as const;
+export const KEYS_SUBCOMMANDS = ["status", "refill"] as const;
+export const PURGE_SUBCOMMANDS = ["set", "now"] as const;
+/** `/settings color` verbs beside the slot names themselves. */
+export const COLOR_VERBS = ["event", "reset"] as const;
+
+/** "'a', 'b', or 'c'": the choices an error names, quoted as typed. */
+export function choiceList(words: readonly string[]): string {
+  const quoted = words.map((w) => `'${w}'`);
+  if (quoted.length <= 2) {
+    return quoted.join(" or ");
+  }
+  return `${quoted.slice(0, -1).join(", ")}, or ${quoted[quoted.length - 1] ?? ""}`;
+}
+
 /** Scope of a `/delete` of your own (outgoing) messages:
  * the last one, the last N, all in the active conversation, or every one
  * across all conversations ("purge"). */
@@ -228,7 +274,11 @@ export function resolveCommandWord(word: string): CommandWord | null {
   if (isCommandWord(word)) {
     return word;
   }
-  return COMMAND_ALIASES[word] ?? null;
+  // Own keys only: a plain-object lookup of "constructor" or "__proto__" would
+  // otherwise resolve to Object.prototype members and reach the dispatcher.
+  return Object.prototype.hasOwnProperty.call(COMMAND_ALIASES, word)
+    ? (COMMAND_ALIASES[word] ?? null)
+    : null;
 }
 
 const ALIAS_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -478,7 +528,10 @@ function parseCommand(word: CommandWord, args: readonly string[], rawLine: strin
       // Anything after the target is an optional inline message, taken verbatim
       // (skip 2 tokens: the command word and the target) so `/chat bob hey there`
       // switches to bob and sends "hey there" in one line.
-      const message = rawRemainder(rawLine, 2);
+      // Measured on the line without its "/", the same text the tokens came
+      // from: on "/ chat bob" the bare "/" would otherwise count as a token
+      // and the target itself would be sent as the message.
+      const message = rawRemainder(rawLine.slice(1), 2);
       return command({ name: "chat", target, message });
     }
     case "verify":
@@ -537,7 +590,7 @@ function parseCommand(word: CommandWord, args: readonly string[], rawLine: strin
         }
         return command({ name: "purge-now", alias });
       }
-      return invalid("expected 'set' or 'now'", usage);
+      return invalid(`expected ${choiceList(PURGE_SUBCOMMANDS)}`, usage);
     }
     case "delete": {
       // A trailing "/s" (the only token that can begin with a slash mid-line,
@@ -778,15 +831,12 @@ function parseCommand(word: CommandWord, args: readonly string[], rawLine: strin
           usage,
         );
       }
-      return invalid(
-        "expected 'rotation', 'notify', 'mask', 'trust', 'theme', 'scheme', 'color', 'font', 'fontsize', 'spacing', 'a11y', or 'emblem'",
-        usage,
-      );
+      return invalid(`expected ${choiceList(SETTINGS_SUBCOMMANDS)}`, usage);
     }
     case "duress": {
       const sub = args[0];
       if (args.length !== 1) {
-        return invalid("expected 'set', 'off', or 'status'", usage);
+        return invalid(`expected ${choiceList(DURESS_SUBCOMMANDS)}`, usage);
       }
       if (sub === "set") {
         return command({ name: "duress-set" });
@@ -797,7 +847,7 @@ function parseCommand(word: CommandWord, args: readonly string[], rawLine: strin
       if (sub === "status") {
         return command({ name: "duress-status" });
       }
-      return invalid("expected 'set', 'off', or 'status'", usage);
+      return invalid(`expected ${choiceList(DURESS_SUBCOMMANDS)}`, usage);
     }
     case "favourite": {
       // /favourite <alias|uid> [off] - `off` unstars, mirroring the
@@ -883,10 +933,7 @@ function parseCommand(word: CommandWord, args: readonly string[], rawLine: strin
             : { name: "group-remove", group: name, target },
         );
       }
-      return invalid(
-        "expected 'new', 'list', 'info', 'open', 'add', 'remove', 'leave', or 'purge'",
-        usage,
-      );
+      return invalid(`expected ${choiceList(GROUP_SUBCOMMANDS)}`, usage);
     }
     case "keys": {
       const sub = args[0];
@@ -896,7 +943,7 @@ function parseCommand(word: CommandWord, args: readonly string[], rawLine: strin
       if (sub === "refill" && args.length === 1) {
         return command({ name: "keys-refill" });
       }
-      return invalid("expected 'status' or 'refill'", usage);
+      return invalid(`expected ${choiceList(KEYS_SUBCOMMANDS)}`, usage);
     }
     case "bench": {
       if (args.length > 1) {

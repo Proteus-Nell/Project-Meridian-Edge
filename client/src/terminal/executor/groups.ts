@@ -78,11 +78,14 @@ export function rosterDigest(members: readonly string[]): string {
   return bytesToHex(sha512(new TextEncoder().encode(canonical)).slice(0, 4)).toUpperCase();
 }
 
+/** An empty roster is valid only for a group this device has left: the last
+ * member leaving produces exactly that, and rejecting it would make the group
+ * vanish from every listing while its history stayed behind, unpurgeable. */
 export function isValidGroup(group: Group): boolean {
   return (
     isGroupId(group.gid) &&
     isGroupName(group.name) &&
-    group.members.length > 0 &&
+    (group.members.length > 0 || !group.active) &&
     group.members.length <= MAX_GROUP_MEMBERS
   );
 }

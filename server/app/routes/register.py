@@ -7,12 +7,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import uid as uid_module
-from ..deps import get_session
+from ..deps import client_ip, enforce_rate_limit, get_session
 from ..models import RecoveryCode, User
-from ..rate_limit import TokenBucketLimiter
 from ..schemas import RegisterRequest, RegisterResponse
 from ..security import generate_recovery_codes, hash_recovery_code
-from ..security_log import record_security_event
 
 router = APIRouter(prefix="/v1")
 
@@ -21,10 +19,6 @@ router = APIRouter(prefix="/v1")
 _MAX_UID_RETRIES = 8
 
 
-def _client_key(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
-
 
 @router.post("/register", status_code=201)
 def register(
@@ -32,12 +26,7 @@ def register(
     request: Request,
     session: Annotated[Session, Depends(get_session)],
 ) -> RegisterResponse:
-    limiter: TokenBucketLimiter = request.app.state.register_limiter
-    if not limiter.allow(_client_key(request)):
-        record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_key(request)
-        )
-        raise HTTPException(status_code=429, detail="rate_limited")
+    enforce_rate_limit(request, request.app.state.register_limiter, client_ip(request))
 
     ik_pub = payload.decoded_ik_pub()
     for _ in range(_MAX_UID_RETRIES):

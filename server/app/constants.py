@@ -1,7 +1,7 @@
 """Shared protocol constants.
 
-Mirrored in client/src/crypto/constants.ts - any change here must be made
-there in the same commit.
+Every name also defined in client/src/crypto/constants.ts must carry the same
+value there, and scripts/audit.py fails CI when one does not.
 """
 
 PROTOCOL_VERSION = 1

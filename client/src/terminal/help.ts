@@ -20,8 +20,24 @@
 // command is FOR: usage alone answers "how do I type it", which is the smaller
 // half of the question.
 
-import { COMMAND_ALIASES, COMMAND_USAGE } from "./parser";
+import { A11Y_FEATURES, COMMAND_ALIASES, COMMAND_USAGE, THEME_ELEMENTS } from "./parser";
 import type { CommandWord } from "./parser";
+import {
+  DEFAULT_EMBLEM,
+  DEFAULT_FONT,
+  DEFAULT_SCHEME,
+  EMBLEM_NAMES,
+  FONT_NAMES,
+  SCHEME_NAMES,
+} from "./theme";
+
+/** "b (default) | a | c": a fixed choice list for a help blurb, built from the
+ * same list the parser accepts, so a new name cannot be missing from /help. */
+function choices(names: readonly string[], fallback: string): string {
+  // A default literally named "default" needs no label saying so.
+  const first = fallback === "default" ? fallback : `${fallback} (default)`;
+  return [first, ...names.filter((n) => n !== fallback)].join(" | ");
+}
 
 /** Fallback when the caller cannot report a real terminal width. */
 export const DEFAULT_HELP_COLUMNS = 80;
@@ -33,6 +49,10 @@ const MAX_LAYOUT_COLUMNS = 96;
 /** Below this, the two-column layout leaves too little room for a description
  * and the stacked layout takes over. */
 const NARROW_COLUMNS = 56;
+
+/** Fewest description columns a wide-layout section may have; below this the
+ * section is stacked like the narrow layout. */
+const MIN_WIDE_DESC_COLUMNS = 20;
 
 /** Smallest width the layout will reason about, so arithmetic stays sane on a
  * terminal reporting something absurd. */
@@ -107,21 +127,21 @@ const SECTIONS: readonly HelpSection[] = [
   {
     title: "Appearance",
     entries: [
-      { cmd: "/settings scheme <name>", blurb: "switch scheme: parchment (default) | dark | olive | contrast | one of yours" },
+      { cmd: "/settings scheme <name>", blurb: `switch scheme: ${choices(SCHEME_NAMES, DEFAULT_SCHEME)} | one of yours` },
       { cmd: "/settings scheme list", blurb: "every scheme you can switch to" },
       { cmd: "/settings scheme new <name>", blurb: "copy the current colors into a scheme of your own" },
       { cmd: "/settings scheme delete <name>", blurb: "delete one of your schemes (presets cannot be)" },
       { cmd: "/settings color <slot> <#hex>", blurb: "edit a color; on a preset this forks it, leaving it intact" },
       { cmd: "/settings color event <slot> <#hex>", blurb: "recolor the [✓] [!] [*] [E###] markers and peer names" },
       { cmd: "/settings color reset", blurb: "put your scheme back to its base preset's colors" },
-      { cmd: "/settings font <name>", blurb: "monospace stack: default | system | classic | wide | compact" },
+      { cmd: "/settings font <name>", blurb: `monospace stack: ${choices(FONT_NAMES, DEFAULT_FONT)}` },
       { cmd: "/settings font list", blurb: "the stacks, and what each one is for" },
       { cmd: "/settings fontsize <10-28>", blurb: "terminal size in px; the terminal re-fits itself" },
       { cmd: "/settings spacing letter <0-4>", blurb: "extra space between characters, in px" },
       { cmd: "/settings spacing line <1-2.5>", blurb: "line height as a multiple of the font size" },
-      { cmd: "/settings emblem <name>", blurb: "medallion glyph: gaia (default) | globe | tree" },
+      { cmd: "/settings emblem <name>", blurb: `medallion glyph: ${choices(EMBLEM_NAMES, DEFAULT_EMBLEM)}` },
       { cmd: "/settings timestamps <on|off>", blurb: "time beside each message, and a dated line per day (on by default)" },
-      { cmd: "/settings theme <layer> <on|off>", blurb: "toggle atmosphere layers" },
+      { cmd: "/settings theme <layer> <on|off>", blurb: `toggle atmosphere layers: ${[...THEME_ELEMENTS, "all"].join(" | ")}` },
     ],
   },
   {
@@ -129,10 +149,10 @@ const SECTIONS: readonly HelpSection[] = [
     entries: [
       { cmd: "/settings trust <auto|manual>", blurb: "auto-verify contacts (TOFU) or verify by hand" },
       { cmd: "/settings mask <asterisk|hidden>", blurb: "passphrase echo style" },
-      { cmd: "/settings rotation <on|off|day>", blurb: "weekly passphrase-rotation prompt" },
+      { cmd: "/settings rotation <on|off|day <weekday>>", blurb: "weekly passphrase-rotation prompt" },
       { cmd: "/settings notify <on|off>", blurb: "desktop notification when a message arrives in the background" },
-      { cmd: "/settings a11y screenreader <on|off>", blurb: "mirror terminal output into an ARIA live region" },
-      { cmd: "/settings a11y motion <on|off>", blurb: "force reduced motion, whatever your OS says" },
+      { cmd: `/settings a11y ${A11Y_FEATURES[0]} <on|off>`, blurb: "mirror terminal output into an ARIA live region" },
+      { cmd: `/settings a11y ${A11Y_FEATURES[1]} <on|off>`, blurb: "force reduced motion, whatever your OS says" },
     ],
   },
   {
@@ -255,7 +275,9 @@ function wideEntry(entry: HelpEntry, cmdWidth: number, width: number): string[] 
 /** One command's rows in the narrow layout: the command alone, its description
  * indented beneath. */
 function narrowEntry(entry: HelpEntry, width: number): string[] {
-  const rows = [`  ${entry.cmd}`];
+  // A command form wider than the indented line wraps at its own spaces rather
+  // than running past the edge.
+  const rows = entry.cmd.length + 2 > width ? wrapText(entry.cmd, width) : [`  ${entry.cmd}`];
   for (const line of wrapText(entry.blurb, Math.max(16, width - 6))) {
     rows.push(`      ${line}`);
   }
@@ -279,8 +301,12 @@ export function renderHelp(columns: number = DEFAULT_HELP_COLUMNS): string[] {
     // Per-section column width, so a short section is not stretched out by the
     // longest command in some other section.
     const cmdWidth = Math.max(...section.entries.map((entry) => entry.cmd.length));
+    // A section whose longest command leaves too little room for its
+    // descriptions stacks instead, or the 16-column floor in wideEntry would
+    // push its lines past the edge just above the narrow cutoff.
+    const stacked = narrow || width - (2 + cmdWidth + 3) < MIN_WIDE_DESC_COLUMNS;
     for (const entry of section.entries) {
-      lines.push(...(narrow ? narrowEntry(entry, width) : wideEntry(entry, cmdWidth, width)));
+      lines.push(...(stacked ? narrowEntry(entry, width) : wideEntry(entry, cmdWidth, width)));
     }
   }
   lines.push("");

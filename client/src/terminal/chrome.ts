@@ -21,6 +21,7 @@ import {
   writeClipboard,
 } from "./copy";
 import { COMMAND_USAGE, isCommandWord } from "./parser";
+import { sanitizeText } from "./renderer";
 import type { CopySink, DayMarker, EventLevel } from "./renderer";
 import type { SuggestionNav } from "./shell";
 import type { EmblemState } from "./executor";
@@ -263,8 +264,17 @@ export class Chrome implements SuggestionNav, CopySink {
     }
     const stamp =
       kind === "message" && this.messageTimestamps ? `${DIM}${this.timestamp()}${RESET} ` : "";
+    // The shell already refuses control characters, but this line is written
+    // straight into the terminal, so it is cleaned here as well.
+    const clean = sanitizeText(line);
     const rendered =
-      kind === "message" ? `${stamp}${DIM}> ${RESET}${line}` : `${DIM}> ${line}${RESET}`;
+      kind === "message" ? `${stamp}${DIM}> ${RESET}${clean}` : `${DIM}> ${clean}${RESET}`;
+    if (kind !== "message") {
+      // A command echo never carries a tick, and must not take over the row a
+      // message still in flight will pin its tick to.
+      this.transcript.write(`${rendered}\r\n`);
+      return;
+    }
     this.transcript.write(`${rendered}\r\n`, () => {
       const marker = this.transcript.registerMarker(-1) ?? null;
       this.lastSentMarker = marker;
@@ -287,13 +297,19 @@ export class Chrome implements SuggestionNav, CopySink {
   }
 
   private tick(glyph: string, className: string): void {
-    const marker = this.lastSentMarker;
-    if (marker === null || marker.line < 0) {
-      return; // nothing to anchor to (e.g. the row scrolled out of scrollback)
-    }
-    const spec: TickSpec = { marker, glyph, className, decoration: null };
-    this.ticks.push(spec);
-    this.pinTick(spec);
+    // xterm parses writes asynchronously and runs write callbacks in order, so
+    // queueing the tick behind an empty write lets the echo's own callback
+    // record its row first. Read now, a fast failure would still see the
+    // previous line's marker, or none.
+    this.transcript.write("", () => {
+      const marker = this.lastSentMarker;
+      if (marker === null || marker.line < 0) {
+        return; // nothing to anchor to (e.g. the row scrolled out of scrollback)
+      }
+      const spec: TickSpec = { marker, glyph, className, decoration: null };
+      this.ticks.push(spec);
+      this.pinTick(spec);
+    });
   }
 
   /** Register (or re-register) a tick's decoration at the CURRENT right edge.
@@ -452,14 +468,17 @@ export class Chrome implements SuggestionNav, CopySink {
     const host = typeof navigator === "undefined" ? undefined : navigator;
     if (await writeClipboard(spec.value, host)) {
       this.status("success", `${spec.label} copied to the clipboard.`);
+      this.input?.focus();
     } else {
       this.selectValue(spec);
       this.status(
         "warning",
         `Your browser did not allow copying here. The ${spec.label} is selected instead, so copy it from the screen.`,
       );
+      // Focus stays with the transcript holding the selection: on the command
+      // line, the Ctrl+C meant to copy it would cancel the line instead.
+      this.transcript.focus();
     }
-    this.input?.focus();
   }
 
   private selectValue(spec: CopySpec): void {
@@ -532,8 +551,10 @@ export class Chrome implements SuggestionNav, CopySink {
       // terminal while the pick lands in its buffer.
       row.addEventListener("pointerdown", (e) => {
         e.preventDefault();
-        this.onPickCb?.(`${word} `);
+        // Closed first: the pick refills the input, which may open a fresh
+        // list (the command's subcommands) that closing afterwards would hide.
         this.render([]);
+        this.onPickCb?.(`${word} `);
       });
       this.suggestEl.appendChild(row);
     }
@@ -730,17 +751,24 @@ export class Chrome implements SuggestionNav, CopySink {
    * `announce` (default true) posts a "Screen cleared." status; the conversation
    * redraw after a /delete passes false so the wipe is silent before it reprints. */
   clearScreen(announce = true): void {
-    for (const spec of this.ticks) {
-      spec.decoration?.dispose();
-    }
-    for (const marker of this.markers) {
-      marker.dispose();
-    }
-    this.ticks.length = 0;
-    this.markers.length = 0;
-    this.lastSentMarker = null;
     this.withdrawCopies();
-    this.transcript.clear();
+    // The buffer work waits its turn in xterm's write queue. clear() itself is
+    // immediate, while writes already issued (the echo of the /clr that asked
+    // for this, say) are still pending and would land on the cleared screen;
+    // queued, it also runs after the callbacks of those writes, so no echo can
+    // re-arm a tick marker on a row that is about to vanish.
+    this.transcript.write("", () => {
+      for (const spec of this.ticks) {
+        spec.decoration?.dispose();
+      }
+      for (const marker of this.markers) {
+        marker.dispose();
+      }
+      this.ticks.length = 0;
+      this.markers.length = 0;
+      this.lastSentMarker = null;
+      this.transcript.clear();
+    });
     // The dividers went with it. Ctrl+L reaches here without passing through
     // the executor, so this is the only place that catches every wipe.
     this.dayMarker?.resetMessageDay();
