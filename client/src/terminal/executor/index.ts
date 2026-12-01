@@ -74,7 +74,7 @@ import {
   doSettingsTrust,
 } from "./settings";
 import { doAck, doVerified, doVerify } from "./trust";
-import { renderActiveConversation, renderHome, returnToPreviousView } from "./views";
+import { focusHome, renderActiveConversation, returnToPreviousView } from "./views";
 
 export class Executor implements ExecutorInternals {
   readonly store: KeyStore;
@@ -364,11 +364,7 @@ export class Executor implements ExecutorInternals {
         if (previousBeforeHome.kind !== "home") {
           this.previousView = previousBeforeHome; // remember for /return
         }
-        this.active = null;
-        this.activeGroup = null;
-        this.shell.setPrompt("> ");
-        refreshChatContext(this); // clears the context line
-        this.enqueueRender((stale) => renderHome(this, stale));
+        focusHome(this);
         return;
       }
       case "return":

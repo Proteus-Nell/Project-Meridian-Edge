@@ -212,6 +212,29 @@ export async function renderHome(x: ExecutorInternals, stale?: () => boolean): P
   );
 }
 
+/** Drop whatever conversation is focused and show the home dashboard: no
+ * one-to-one chat, no group, the bare "> " prompt, the status-strip context
+ * cleared, and a home redraw queued on the render lane.
+ *
+ * Every path that leaves a conversation goes through here. Clearing `active`
+ * and `activeGroup` together is the point: a "> " prompt over a group that is
+ * still focused would send the next typed line into that group.
+ *
+ * @param x - executor state
+ * @param forgetPrevious - also drop the /return target, for when the screen it
+ *   names no longer exists (a removed contact, a purged group). Defaults to false.
+ */
+export function focusHome(x: ExecutorInternals, forgetPrevious = false): void {
+  x.active = null;
+  x.activeGroup = null;
+  if (forgetPrevious) {
+    x.previousView = null;
+  }
+  x.shell.setPrompt("> ");
+  refreshChatContext(x);
+  x.enqueueRender((stale) => renderHome(x, stale));
+}
+
 /** `/return`: toggle back to the screen shown before the current one, naming
  * where it went. The two screens swap each call, so /return alternates like
  * a back/forward button. Falls back to home if the remembered conversation's
@@ -225,24 +248,15 @@ export async function returnToPreviousView(x: ExecutorInternals): Promise<void> 
   const target = x.previousView;
   x.previousView = current; // swap so a second /return comes back here
   if (target.kind === "home") {
-    x.active = null;
-    x.activeGroup = null;
-    x.shell.setPrompt("> ");
-    refreshChatContext(x);
+    focusHome(x);
     x.renderer.event("info", "Returned to home.");
-    x.enqueueRender((stale) => renderHome(x, stale));
     return;
   }
   if (target.kind === "group") {
     const group = await loadGroup(x, target.gid);
     if (group === null) {
-      x.active = null;
-      x.activeGroup = null;
-      x.previousView = null;
-      x.shell.setPrompt("> ");
-      refreshChatContext(x);
+      focusHome(x, true);
       x.renderer.event("warning", "That group is no longer available, so you are back at home.");
-      x.enqueueRender((stale) => renderHome(x, stale));
       return;
     }
     x.active = null;
@@ -256,13 +270,8 @@ export async function returnToPreviousView(x: ExecutorInternals): Promise<void> 
   }
   const contact = findContactByUid(x, target.uid);
   if (contact === null) {
-    x.active = null;
-    x.activeGroup = null;
-    x.previousView = null;
-    x.shell.setPrompt("> ");
-    refreshChatContext(x);
+    focusHome(x, true);
     x.renderer.event("warning", "That conversation is no longer available, so you are back at home.");
-    x.enqueueRender((stale) => renderHome(x, stale));
     return;
   }
   x.active = contact;

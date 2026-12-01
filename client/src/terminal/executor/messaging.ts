@@ -61,7 +61,7 @@ import type {
 import { handleKeyChange } from "./trust";
 import { applyIncomingDeletion, applyIncomingTimer, purgeExpired } from "./lifecycle";
 import { refreshChatContext } from "./context";
-import { renderHome } from "./views";
+import { focusHome, renderHome } from "./views";
 
 /** Send one already-echoed outgoing message to `target`, then mark that row
  * delivered or failed via the chrome tick, with a status line on success.
@@ -1079,10 +1079,7 @@ export async function applyIncomingGroup(
         // to is the one on screen. Leaving it focused would let the next
         // typed line keep routing into a group nothing more will ever arrive
         // in, exactly like a stale activeGroup let /return misroute earlier.
-        x.activeGroup = null;
-        x.shell.setPrompt("> ");
-        x.chrome.setChatContext(null);
-        x.enqueueRender((stale) => renderHome(x, stale));
+        focusHome(x);
       }
       x.renderer.event(
         "security",

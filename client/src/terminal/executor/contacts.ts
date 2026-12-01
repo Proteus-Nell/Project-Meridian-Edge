@@ -18,7 +18,7 @@ import { favouriteMark, normalizeContact, sortContacts } from "./records";
 import type { Contact, PendingRequest } from "./records";
 import { loadGroups } from "./groups";
 import { recordMessage } from "./messaging";
-import { renderHome } from "./views";
+import { focusHome, renderHome } from "./views";
 
 export async function doAdd(
   x: ExecutorInternals,
@@ -164,7 +164,7 @@ export async function doRemove(
   await forgetContact(x, contact, purge);
   await saveContacts(x);
   if (x.active?.uid === contact.uid) {
-    goHomeAfterRemoval(x);
+    focusHome(x, true); // the conversation on screen no longer exists
   } else if (x.previousView?.kind === "chat" && x.previousView.uid === contact.uid) {
     x.previousView = null; // the remembered screen is gone
   }
@@ -197,7 +197,7 @@ async function removeAllContacts(x: ExecutorInternals, purge: boolean): Promise<
   x.contacts.clear();
   x.unread.clear();
   await saveContacts(x);
-  goHomeAfterRemoval(x);
+  focusHome(x, true); // every conversation it could have shown is gone
   await refreshEmblemState(x);
   x.renderer.event("success", `Removed all ${count} contact(s)${suffix}.`);
   await warnStaleGroupMemberships(x, removed);
@@ -254,18 +254,6 @@ async function warnStaleGroupMemberships(
     "warning",
     `${stale.length} group(s) still list one or more of the removed contacts. Run /group remove <name> <uid> for each stale member, or they will show up as unreachable on the next send.`,
   );
-}
-
-/** Return to the home dashboard after the focused (or every) contact was
- * removed: the conversation it showed no longer exists. Clears a focused group
- * too, so the "> " prompt never hides a group that typed lines still go to. */
-function goHomeAfterRemoval(x: ExecutorInternals): void {
-  x.active = null;
-  x.activeGroup = null;
-  x.previousView = null;
-  x.shell.setPrompt("> ");
-  refreshChatContext(x);
-  x.enqueueRender((stale) => renderHome(x, stale));
 }
 
 /** `/favourite <alias|uid> [off]`: pin a contact to the top of every listing,

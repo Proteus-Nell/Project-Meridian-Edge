@@ -34,7 +34,7 @@ import type { Group } from "./groups";
 import { fanOutToGroup, recordGroupMessage, sentInstant } from "./messaging";
 import { MAX_GROUP_MEMBERS, isGroupName } from "./payload";
 import type { StoredGroupMessage } from "./records";
-import { renderGroupConversation, renderHome } from "./views";
+import { focusHome, renderGroupConversation } from "./views";
 
 /** Resolve a group by name, reporting the failure. */
 async function requireGroup(x: ExecutorInternals, name: string): Promise<Group | null> {
@@ -308,10 +308,7 @@ export async function doGroupLeave(x: ExecutorInternals, name: string): Promise<
   await saveGroup(x, updated);
   x.unread.delete(group.gid);
   if (x.activeGroup?.gid === group.gid) {
-    x.activeGroup = null;
-    x.shell.setPrompt("> ");
-    x.chrome.setChatContext(null);
-    x.enqueueRender((stale) => renderHome(x, stale));
+    focusHome(x);
   }
   x.renderer.event(
     "success",
@@ -417,10 +414,7 @@ export async function doGroupPurge(x: ExecutorInternals, name: string): Promise<
   await x.store.deleteKey(`group/${group.gid}`);
   x.unread.delete(group.gid);
   if (x.activeGroup?.gid === group.gid) {
-    x.activeGroup = null;
-    x.shell.setPrompt("> ");
-    x.chrome.setChatContext(null);
-    x.enqueueRender((stale) => renderHome(x, stale));
+    focusHome(x);
   }
   x.renderer.event(
     "success",
