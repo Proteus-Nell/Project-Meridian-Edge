@@ -6,6 +6,15 @@ import {
   longestCommonPrefix,
   suggestCommand,
 } from "../src/terminal/suggest";
+import {
+  COMMAND_ALIASES,
+  DURESS_SUBCOMMANDS,
+  GROUP_SUBCOMMANDS,
+  KEYS_SUBCOMMANDS,
+  PURGE_SUBCOMMANDS,
+  SETTINGS_SUBCOMMANDS,
+  parseLine,
+} from "../src/terminal/parser";
 
 describe("commandSuggestions", () => {
   it("prefix-matches slash words while typing the command", () => {
@@ -145,5 +154,44 @@ describe("argument completion gaps (audit)", () => {
     ]);
     expect(commandSuggestions("/settings theme bogus ")).toEqual([]);
     expect(commandSuggestions("/settings a11y bogus ")).toEqual([]);
+  });
+});
+
+describe("one source for every command list (audit: duplicated tables)", () => {
+  const families: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ["settings", SETTINGS_SUBCOMMANDS],
+    ["group", GROUP_SUBCOMMANDS],
+    ["duress", DURESS_SUBCOMMANDS],
+    ["keys", KEYS_SUBCOMMANDS],
+    ["purge", PURGE_SUBCOMMANDS],
+  ];
+
+  it("offers exactly the subcommands the parser names", () => {
+    for (const [word, subs] of families) {
+      expect(commandSuggestions(`/${word} `)).toEqual(subs.map((sub) => `/${word} ${sub}`));
+    }
+  });
+
+  it("names every subcommand in the parser's own error, and parses each one", () => {
+    for (const [word, subs] of families) {
+      const wrong = parseLine(`/${word} nonsense`);
+      expect(wrong.kind).toBe("invalid");
+      const message = wrong.kind === "invalid" ? wrong.error : "";
+      for (const sub of subs) {
+        expect(message, `/${word} error lists '${sub}'`).toContain(`'${sub}'`);
+        // Whatever arguments a subcommand needs, it must not fall through to
+        // the "unknown subcommand" error that lists them all.
+        const attempt = parseLine(`/${word} ${sub}`);
+        if (attempt.kind === "invalid") {
+          expect(attempt.error, `/${word} ${sub}`).not.toBe(message);
+        }
+      }
+    }
+  });
+
+  it("suggests the target of every executing alias", () => {
+    for (const [alias, target] of Object.entries(COMMAND_ALIASES)) {
+      expect(suggestCommand(alias), alias).toBe(`/${target}`);
+    }
   });
 });

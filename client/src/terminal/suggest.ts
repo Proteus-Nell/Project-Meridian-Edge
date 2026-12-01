@@ -7,14 +7,21 @@
 
 import {
   A11Y_FEATURES,
+  COLOR_VERBS,
+  COMMAND_ALIASES,
   COMMAND_USAGE,
+  DURESS_SUBCOMMANDS,
+  GROUP_SUBCOMMANDS,
+  KEYS_SUBCOMMANDS,
+  PURGE_SUBCOMMANDS,
+  SETTINGS_SUBCOMMANDS,
   SPACING_KINDS,
   THEME_ELEMENTS,
   WEEKDAYS,
   isCommandWord,
 } from "./parser";
 import type { CommandWord } from "./parser";
-import { EMBLEM_NAMES, EVENT_COLOR_SLOTS, FONT_NAMES, SCHEME_NAMES } from "./theme";
+import { COLOR_SLOTS, EMBLEM_NAMES, EVENT_COLOR_SLOTS, FONT_NAMES, SCHEME_NAMES } from "./theme";
 
 // Resolved lazily, not at module load: parser.ts imports this module and this
 // module imports parser.ts, so touching COMMAND_USAGE at top level would read it
@@ -28,35 +35,35 @@ function commandWords(): CommandWord[] {
   return cachedWords;
 }
 
-/** Common alternates a user might type for a real command. Checked before the
- * fuzzy fallback so intentional synonyms (sign-up, logon, msg) map crisply
- * rather than landing on whatever happens to be nearest by edit distance. */
-const SYNONYMS: Record<string, CommandWord> = {
-  signup: "register",
-  "sign-up": "register",
+/** Alternates a user might type that are only SUGGESTED, never executed. The
+ * executing ones live in parser.ts::COMMAND_ALIASES and are consulted first
+ * (see synonymFor), so an alias added there is suggested here with no second
+ * entry to forget. Kept apart because these are not safe to run unconfirmed:
+ * "exit" or "quit" is a guess at /logout, not a request for it. */
+const SUGGESTION_ONLY_SYNONYMS: Record<string, CommandWord> = {
   create: "register",
   join: "register",
   recovery: "recover",
-  restore: "recover",
-  signin: "login",
-  "sign-in": "login",
-  logon: "login",
   "log-in": "login",
   auth: "login",
-  signout: "logout",
-  "sign-out": "logout",
   "log-out": "logout",
   exit: "logout",
   quit: "logout",
-  message: "chat",
-  msg: "chat",
-  text: "chat",
-  dm: "chat",
   talk: "chat",
   open: "chat",
-  clear: "clr",
-  cls: "clr",
 };
+
+/** The command an intentional synonym points at, or undefined. Looked up at
+ * call time: reading COMMAND_ALIASES at module load would hit the
+ * parser/suggest import cycle before parser.ts has initialised it. */
+function synonymFor(word: string): CommandWord | undefined {
+  for (const table of [COMMAND_ALIASES, SUGGESTION_ONLY_SYNONYMS]) {
+    if (Object.prototype.hasOwnProperty.call(table, word)) {
+      return table[word];
+    }
+  }
+  return undefined;
+}
 
 /** The fixed keyword choices for the *next* argument of `word`, given the
  * argument tokens already typed. Returns [] where the next argument is free-form
@@ -69,21 +76,7 @@ function nextArgOptions(word: CommandWord, priorArgs: readonly string[]): string
   switch (word) {
     case "settings": {
       if (n === 0) {
-        return [
-          "rotation",
-          "notify",
-          "mask",
-          "theme",
-          "scheme",
-          "emblem",
-          "timestamps",
-          "color",
-          "trust",
-          "font",
-          "fontsize",
-          "spacing",
-          "a11y",
-        ];
+        return [...SETTINGS_SUBCOMMANDS];
       }
       switch (first) {
         case "rotation":
@@ -126,7 +119,7 @@ function nextArgOptions(word: CommandWord, priorArgs: readonly string[]): string
           return [];
         case "color":
           if (n === 1) {
-            return ["accent", "background", "panel", "text", "muted", "event", "reset"];
+            return [...COLOR_SLOTS, ...COLOR_VERBS];
           }
           if (n === 2 && priorArgs[1] === "event") {
             return [...EVENT_COLOR_SLOTS];
@@ -146,19 +139,17 @@ function nextArgOptions(word: CommandWord, priorArgs: readonly string[]): string
       // Optional "all": sign out every other device.
       return n === 0 ? ["all"] : [];
     case "duress":
-      return n === 0 ? ["set", "off", "status"] : [];
+      return n === 0 ? [...DURESS_SUBCOMMANDS] : [];
     case "group":
       // The group name that follows is free-form, so only the verb is offered.
-      return n === 0
-        ? ["new", "list", "info", "open", "add", "remove", "leave", "sync", "purge"]
-        : [];
+      return n === 0 ? [...GROUP_SUBCOMMANDS] : [];
     case "favourite":
       // The contact (first arg) is a free-form alias/uid; `off` unstars.
       return n === 1 ? ["off"] : [];
     case "keys":
-      return n === 0 ? ["status", "refill"] : [];
+      return n === 0 ? [...KEYS_SUBCOMMANDS] : [];
     case "purge":
-      return n === 0 ? ["set", "now"] : [];
+      return n === 0 ? [...PURGE_SUBCOMMANDS] : [];
     case "delete":
       if (n === 0) return ["last", "all", "purge"];
       if (n === 1 && first !== "/s") return ["/s"];
@@ -242,7 +233,7 @@ export function suggestCommand(word: string): string | null {
   if (w.length === 0) {
     return null;
   }
-  const synonym = Object.prototype.hasOwnProperty.call(SYNONYMS, w) ? SYNONYMS[w] : undefined;
+  const synonym = synonymFor(w);
   if (synonym !== undefined) {
     return `/${synonym}`;
   }
