@@ -16,7 +16,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { bytesToHex, concatBytes } from "@noble/hashes/utils.js";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 
-import { KDF_INFO_CK, KDF_INFO_KX, PROTOCOL_VERSION } from "./constants";
+import { AEAD_NONCE_BYTES, KDF_INFO_CK, KDF_INFO_KX, PROTOCOL_VERSION } from "./constants";
 import { verifyOpkInBatch, verifySpk } from "./prekeys";
 import { decodeKxEnvelope, encodeKxEnvelope } from "./envelope";
 
@@ -128,7 +128,7 @@ export function initiateKx(
   ss2?.fill(0);
   const sig = ml_dsa65.sign(transcript, myIkSec);
   const messageKey = deriveMessageKey(rk);
-  const nonce = crypto.getRandomValues(new Uint8Array(24));
+  const nonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES));
   const ciphertext = xchacha20poly1305(messageKey, nonce, transcript).encrypt(plaintext);
   messageKey.fill(0);
 

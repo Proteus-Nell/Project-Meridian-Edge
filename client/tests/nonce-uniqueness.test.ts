@@ -7,7 +7,8 @@
 
 import { describe, expect, it } from "vitest";
 
-const NONCE_BYTES = 24;
+import { AEAD_NONCE_BYTES as NONCE_BYTES } from "../src/crypto/constants";
+
 const SAMPLES = 1_000_000;
 
 describe("AEAD nonce uniqueness", () => {

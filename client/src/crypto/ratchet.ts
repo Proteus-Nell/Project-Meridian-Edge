@@ -48,7 +48,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { concatBytes } from "@noble/hashes/utils.js";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 
-import { KDF_INFO_CK, KDF_INFO_HDR, KDF_INFO_RK } from "./constants";
+import { AEAD_NONCE_BYTES, KDF_INFO_CK, KDF_INFO_HDR, KDF_INFO_RK } from "./constants";
 import { decodeMsgHeader, encodeMsgHeader } from "./envelope";
 import type { MsgHeader } from "./envelope";
 import { isValidKemPublicKey } from "./prekeys";
@@ -63,7 +63,6 @@ export const MAX_SKIP = 256;
  * offer up to this many re-offers old. */
 export const MAX_STALE_OFFERS = 4;
 
-const NONCE_BYTES = 24;
 
 const encoder = new TextEncoder();
 const CK_INFO = encoder.encode(KDF_INFO_CK);
@@ -243,12 +242,12 @@ export function ratchetEncrypt(state: RatchetState, plaintext: Uint8Array): Uint
   //    ciphertext as associated data (binds counters/KEM material to the payload).
   const header: MsgHeader = { n, pn: state.pn, kemPk, kemCt };
   const headerPlain = encodeMsgHeader(header);
-  const headerNonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+  const headerNonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES));
   const hk = headerKey(state.hks);
   const headerCipher = xchacha20poly1305(hk, headerNonce).encrypt(headerPlain);
   hk.fill(0);
 
-  const bodyNonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+  const bodyNonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES));
   const bodyCipher = xchacha20poly1305(mk, bodyNonce, headerCipher).encrypt(plaintext);
   mk.fill(0);
 
@@ -570,18 +569,18 @@ function frameMsg(
   bodyCipher: Uint8Array,
 ): Uint8Array {
   const out = new Uint8Array(
-    NONCE_BYTES + 2 + headerCipher.length + NONCE_BYTES + 4 + bodyCipher.length,
+    AEAD_NONCE_BYTES + 2 + headerCipher.length + AEAD_NONCE_BYTES + 4 + bodyCipher.length,
   );
   const view = new DataView(out.buffer);
   let off = 0;
   out.set(headerNonce, off);
-  off += NONCE_BYTES;
+  off += AEAD_NONCE_BYTES;
   view.setUint16(off, headerCipher.length, false);
   off += 2;
   out.set(headerCipher, off);
   off += headerCipher.length;
   out.set(bodyNonce, off);
-  off += NONCE_BYTES;
+  off += AEAD_NONCE_BYTES;
   view.setUint32(off, bodyCipher.length, false);
   off += 4;
   out.set(bodyCipher, off);
@@ -589,22 +588,22 @@ function frameMsg(
 }
 
 function unframeMsg(body: Uint8Array): FramedMsg | null {
-  if (body.length < NONCE_BYTES + 2) {
+  if (body.length < AEAD_NONCE_BYTES + 2) {
     return null;
   }
   const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
   let off = 0;
-  const headerNonce = body.slice(off, off + NONCE_BYTES);
-  off += NONCE_BYTES;
+  const headerNonce = body.slice(off, off + AEAD_NONCE_BYTES);
+  off += AEAD_NONCE_BYTES;
   const headerLen = view.getUint16(off, false);
   off += 2;
-  if (off + headerLen + NONCE_BYTES + 4 > body.length) {
+  if (off + headerLen + AEAD_NONCE_BYTES + 4 > body.length) {
     return null;
   }
   const headerCipher = body.slice(off, off + headerLen);
   off += headerLen;
-  const bodyNonce = body.slice(off, off + NONCE_BYTES);
-  off += NONCE_BYTES;
+  const bodyNonce = body.slice(off, off + AEAD_NONCE_BYTES);
+  off += AEAD_NONCE_BYTES;
   const bodyLen = view.getUint32(off, false);
   off += 4;
   if (off + bodyLen !== body.length) {

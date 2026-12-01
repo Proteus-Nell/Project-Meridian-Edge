@@ -16,6 +16,8 @@ import { argon2id } from "@noble/hashes/argon2.js";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 
 import {
+  AEAD_NONCE_BYTES,
+  AEAD_TAG_BYTES,
   ARGON2ID_ITERATIONS,
   ARGON2ID_MEM_KIB,
   ARGON2ID_PARALLELISM,
@@ -39,19 +41,17 @@ const META_KEY = "__meta__";
 const PREFS_KEY = "__prefs__";
 const DEK_BYTES = 32;
 const SALT_BYTES = 16;
-const NONCE_BYTES = 24;
 const STORE_VERSION = 1;
 
 const DEK_AD = "meridian-edge-dek";
 const DURESS_AD = "meridian-edge-duress";
-const POLY1305_TAG_BYTES = 16;
 /** Duress payloads are zero-padded to a fixed size before sealing, so the
  * envelope is one constant length whatever it carries - and so the disarmed
  * decoy (random bytes of exactly this length) is indistinguishable from a real
  * one. Sized to clear an ML-DSA-65 secret key plus its JSON framing. */
 const DURESS_PAYLOAD_BYTES = 8192;
 const DURESS_LENGTH_PREFIX_BYTES = 4;
-const DURESS_CT_BYTES = DURESS_PAYLOAD_BYTES + POLY1305_TAG_BYTES;
+const DURESS_CT_BYTES = DURESS_PAYLOAD_BYTES + AEAD_TAG_BYTES;
 
 interface WrappedRecord {
   readonly nonce: Uint8Array;
@@ -82,7 +82,7 @@ interface MetaRecord {
 function decoyDuress(): DuressRecord {
   return {
     salt: crypto.getRandomValues(new Uint8Array(SALT_BYTES)),
-    nonce: crypto.getRandomValues(new Uint8Array(NONCE_BYTES)),
+    nonce: crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES)),
     ct: crypto.getRandomValues(new Uint8Array(DURESS_CT_BYTES)),
   };
 }
@@ -454,7 +454,7 @@ export class KeyStore {
     const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
     const dek = crypto.getRandomValues(new Uint8Array(DEK_BYTES));
     const kek = deriveKek(passphrase, salt, params);
-    const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+    const nonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES));
     const ct = xchacha20poly1305(kek, nonce, new TextEncoder().encode(DEK_AD)).encrypt(dek);
     kek.fill(0);
     const meta: MetaRecord = {
@@ -532,7 +532,7 @@ export class KeyStore {
     const meta = await this.readMeta();
     const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
     const kek = deriveKek(passphrase, salt, meta.params);
-    const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+    const nonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES));
     const padded = padDuressPayload(payload);
     const ct = xchacha20poly1305(kek, nonce, new TextEncoder().encode(DURESS_AD)).encrypt(padded);
     kek.fill(0);
@@ -589,7 +589,7 @@ export class KeyStore {
 
   async putBytes(key: string, value: Uint8Array): Promise<void> {
     const dek = this.requireDek();
-    const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+    const nonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES));
     const ct = xchacha20poly1305(dek, nonce, new TextEncoder().encode(key)).encrypt(value);
     const record: WrappedRecord = { nonce, ct };
     await this.writeRaw(key, record);
@@ -659,7 +659,7 @@ export class KeyStore {
     }
     const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
     const newKek = deriveKek(newPassphrase, salt, meta.params);
-    const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+    const nonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_BYTES));
     const ct = xchacha20poly1305(newKek, nonce, new TextEncoder().encode(DEK_AD)).encrypt(dek);
     newKek.fill(0);
     const next: MetaRecord = { ...meta, salt, wrappedDek: { nonce, ct } };

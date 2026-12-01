@@ -11,6 +11,8 @@
 // decode() is total: malformed input returns null, never throws.
 
 import {
+  AEAD_NONCE_BYTES,
+  AEAD_TAG_BYTES,
   MAX_PAYLOAD_BYTES,
   ML_DSA_65_PUBKEY_BYTES,
   ML_DSA_65_SIG_BYTES,
@@ -33,8 +35,6 @@ export function envelopeType(bytes: Uint8Array): number | null {
 }
 
 const HASH_BYTES = 64;
-const AEAD_NONCE_BYTES = 24;
-const AEAD_TAG_BYTES = 16;
 const HEADER_BYTES = 3;
 
 function requireLength(field: Uint8Array, expected: number, name: string): void {

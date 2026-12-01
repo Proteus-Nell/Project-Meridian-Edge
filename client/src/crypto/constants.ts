@@ -1,5 +1,6 @@
-// Shared protocol constants. Mirrored in server/app/constants.py -
-// any change here must be made there in the same commit.
+// Shared protocol constants. Every name also defined in
+// server/app/constants.py must carry the same value there, and
+// scripts/audit.py fails CI when one does not.
 
 export const PROTOCOL_VERSION = 1;
 
@@ -35,8 +36,13 @@ export const ACK_MAX_IDS = 256;
 // Recovery codes: 80 bits, Crockford Base32, 16 chars.
 export const RECOVERY_CODE_CHARS = 16;
 
-// Login nonces.
+// Login nonces (the server-issued challenge, not an AEAD nonce).
 export const NONCE_BYTES = 32;
+
+// XChaCha20-Poly1305, the one AEAD every layer uses (KX, ratchet, local store).
+// Client-only: the server never opens a ciphertext.
+export const AEAD_NONCE_BYTES = 24;
+export const AEAD_TAG_BYTES = 16;
 
 // Prekeys.
 export const OPK_BATCH_MAX = 50;

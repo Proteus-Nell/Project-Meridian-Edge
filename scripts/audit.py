@@ -11,6 +11,9 @@ Scope:
     client/vite.config.ts                  (the page-level CSP, cross-checked)
   - deploy/nginx.conf, deploy/Caddyfile    (the request-body cap, checked against
                                             the largest valid request)
+  - client/src/crypto/constants.ts,
+    server/app/constants.py                (protocol constants defined on both
+                                            sides, which must agree)
 
 Out of scope by design: the top-level bench/ AND client/src/bench/. Both hold
 the classical baselines (X25519, Ed25519) that exist only as the B1/B2
@@ -20,6 +23,7 @@ client/src/bench/ so Vite/tsc/vitest see it, but it is not application code.
 
 from __future__ import annotations
 
+import ast
 import re
 import runpy
 import sys
@@ -239,6 +243,126 @@ def check_body_caps() -> list[str]:
     return findings
 
 
+# The protocol constants live twice, once per language, and nothing kept the two
+# in step: the server's ACK_MAX_IDS had no client twin at all, so the client
+# acked a whole inbox in one request the server refused. Every name defined on
+# both sides must now carry one value, and the names below must exist on both
+# (so a parse that silently found nothing cannot pass for agreement).
+CLIENT_CONSTANTS = "client/src/crypto/constants.ts"
+SERVER_CONSTANTS = "server/app/constants.py"
+MIRRORED_CONSTANTS: tuple[str, ...] = (
+    "PROTOCOL_VERSION",
+    "KDF_INFO_KX",
+    "KDF_INFO_RK",
+    "KDF_INFO_CK",
+    "KDF_INFO_HDR",
+    "ARGON2ID_MEM_KIB",
+    "ARGON2ID_ITERATIONS",
+    "ARGON2ID_PARALLELISM",
+    "UID_BYTES",
+    "UID_CHARS",
+    "CROCKFORD_ALPHABET",
+    "ML_DSA_65_PUBKEY_BYTES",
+    "ML_DSA_65_SIG_BYTES",
+    "ML_KEM_768_PUBKEY_BYTES",
+    "ML_KEM_768_CT_BYTES",
+    "MAX_PAYLOAD_BYTES",
+    "ACK_MAX_IDS",
+    "RECOVERY_CODE_CHARS",
+    "NONCE_BYTES",
+    "OPK_BATCH_MAX",
+    "OPK_LOW_WATERMARK",
+)
+
+_TS_CONST = re.compile(r"^export const (\w+)(?:\s*:\s*[^=]+)?\s*=\s*([^;]+);", re.MULTILINE)
+_ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv)
+
+
+def _literal_value(expr: str) -> int | float | str:
+    """
+    Evaluate a constant initializer made only of literals and arithmetic.
+
+    TypeScript and Python agree on the syntax of these (numbers, quoted strings,
+    + - * /), so the initializer is parsed as a Python expression and walked by
+    hand rather than executed.
+
+    Args:
+        expr (str): The initializer text, e.g. "10 * 60 * 1000".
+
+    Returns:
+        int | float | str: Its value.
+
+    Raises:
+        ValueError: If it is anything else (an array, a call, another name).
+        TypeError: If it does arithmetic on a string.
+    """
+
+    def walk(node: ast.expr) -> int | float | str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str)):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, _ARITHMETIC):
+            left, right = walk(node.left), walk(node.right)
+            if isinstance(left, str) or isinstance(right, str):
+                raise TypeError("string arithmetic")
+            op = node.op
+            if isinstance(op, ast.Add):
+                return left + right
+            if isinstance(op, ast.Sub):
+                return left - right
+            if isinstance(op, ast.Mult):
+                return left * right
+            if isinstance(op, ast.Div):
+                return left / right
+            return left // right
+        raise ValueError(f"not a literal: {ast.dump(node)}")
+
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError as err:
+        raise ValueError(str(err)) from None
+    return walk(tree.body)
+
+
+def client_constants() -> dict[str, int | float | str]:
+    """Every literal-valued `export const` in the client's constants module."""
+    text = (ROOT / CLIENT_CONSTANTS).read_text(encoding="utf-8", errors="replace")
+    values: dict[str, int | float | str] = {}
+    for name, expr in _TS_CONST.findall(text):
+        try:
+            values[name] = _literal_value(expr)
+        except (ValueError, TypeError):
+            continue  # arrays, template literals: not part of the shared surface
+    return values
+
+
+def check_constant_parity() -> tuple[list[str], int]:
+    """
+    Compare the client's and the server's protocol constants.
+
+    Returns:
+        tuple[list[str], int]: findings, and how many shared names were compared.
+    """
+    client = client_constants()
+    server = {
+        name: value
+        for name, value in runpy.run_path(str(ROOT / SERVER_CONSTANTS)).items()
+        if name.isupper() and isinstance(value, (int, float, str))
+    }
+    findings = [
+        f"{rel}: mirrored constant {name} is missing"
+        for rel, values in ((CLIENT_CONSTANTS, client), (SERVER_CONSTANTS, server))
+        for name in MIRRORED_CONSTANTS
+        if name not in values
+    ]
+    shared = sorted(set(client) & set(server))
+    findings += [
+        f"constant {name} differs: client {client[name]!r}, server {server[name]!r}"
+        for name in shared
+        if client[name] != server[name]
+    ]
+    return findings, len(shared)
+
+
 def scan(files: list[Path], patterns: list[str]) -> list[str]:
     compiled = [re.compile(p, re.MULTILINE) for p in patterns]
     findings: list[str] = []
@@ -270,6 +394,8 @@ def main() -> int:
     findings += scan(server_files, SERVER_FORBIDDEN)
     findings += check_csp()
     findings += check_body_caps()
+    parity, shared = check_constant_parity()
+    findings += parity
 
     if findings:
         print(f"AUDIT FAILED: {len(findings)} finding(s)")
@@ -277,7 +403,7 @@ def main() -> int:
             print(f"  {finding}")
         return 1
     print(
-        f"audit clean: {len(client_files)} client file(s), "
+        f"audit clean: {shared} shared constant(s) agree, {len(client_files)} client file(s), "
         f"{len(server_files)} server file(s) scanned, "
         f"{len(CSP_SOURCES)} CSP source(s) agree, "
         f"edge body caps admit the largest valid request ({largest_valid_body()} bytes)"
