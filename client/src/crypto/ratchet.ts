@@ -30,6 +30,17 @@
 //   hkr  - root keying the peer's current turn (what we decrypt with)
 //   nhkr - root keying the peer's *next* turn (set whenever the root rolls)
 // A receiver tries hkr, then nhkr; success under nhkr means a new turn began.
+//
+// Turn discipline: turns strictly alternate, and every message carries the
+// sender's current offer, so two rules keep the two roots from forking.
+//   - An offer is kept until the peer answers it. A mid-turn re-offer retires
+//     the previous secret into a small ring instead of wiping it, because the
+//     peer may already be encapsulating to it; an accept is matched by trial
+//     decapsulation across the ring, and answering any of them retires all.
+//   - A message from a peer chain we have already answered (respondedChainId)
+//     is read, but its offer is ignored and it does not start a new turn: it is
+//     a late straggler of the peer's previous turn, and acting on it would roll
+//     the root a second time and wipe the offer the peer is about to accept.
 
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { sha512 } from "@noble/hashes/sha2.js";
@@ -40,11 +51,17 @@ import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { KDF_INFO_CK, KDF_INFO_HDR, KDF_INFO_RK } from "./constants";
 import { decodeMsgHeader, encodeMsgHeader } from "./envelope";
 import type { MsgHeader } from "./envelope";
+import { isValidKemPublicKey } from "./prekeys";
 
 /** A KEM offer is refreshed at least this often within one unbroken turn. */
 export const KEM_STEP_INTERVAL = 10;
-/** Skipped-message-key cache bound per session; beyond this we refuse. */
+/** Skipped-message-key cache bound per session. A single gap past it is
+ * refused; otherwise the oldest cached keys are evicted to make room. */
 export const MAX_SKIP = 256;
+/** Earlier, still-unanswered offers kept beside the current one. Each covers
+ * KEM_STEP_INTERVAL messages of one unbroken turn, so the peer may answer an
+ * offer up to this many re-offers old. */
+export const MAX_STALE_OFFERS = 4;
 
 const NONCE_BYTES = 24;
 
@@ -117,10 +134,12 @@ export interface RatchetState {
   // KEM offer/accept bookkeeping.
   sendKemSk: Uint8Array | null; // secret for the public we are currently offering
   sendKemPk: Uint8Array | null; // the public we are offering (echoed until accepted)
+  staleKemSks: Uint8Array[]; // earlier unanswered offers of this turn, newest first
   peerKemPk: Uint8Array | null; // peer's latest offer, awaiting our encapsulation
   sinceOffer: number; // sends since our last fresh offer (drives the every-N rule)
   // Out-of-order: skipped keys, keyed `${chainId}:${n}`, insertion-ordered.
   recvChainId: number; // increments each time a new receiving chain starts
+  respondedChainId: number; // receiving chain our latest new turn answered; -1 = none
   skipped: Map<string, Uint8Array>;
 }
 
@@ -144,9 +163,11 @@ export function initRatchet(rk: Uint8Array, role: Role): RatchetState {
     nhkr: null,
     sendKemSk: null,
     sendKemPk: null,
+    staleKemSks: [],
     peerKemPk: null,
     sinceOffer: KEM_STEP_INTERVAL,
     recvChainId: 0,
+    respondedChainId: -1,
     skipped: new Map(),
   };
 }
@@ -155,6 +176,9 @@ export function initRatchet(rk: Uint8Array, role: Role): RatchetState {
  * body (framed header + payload); the caller wraps it with envelope type MSG. */
 export function ratchetEncrypt(state: RatchetState, plaintext: Uint8Array): Uint8Array {
   const newTurn = state.lastAction === "recv";
+  // Encapsulate before touching any state, so a throw leaves it unchanged.
+  const enc =
+    newTurn && state.peerKemPk !== null ? ml_kem768.encapsulate(state.peerKemPk) : null;
 
   // 1. On a new turn, snapshot the header key to the root both parties share now
   //    (pre-roll). A KEM accept then rolls the root for a fresh sending chain and
@@ -163,8 +187,8 @@ export function ratchetEncrypt(state: RatchetState, plaintext: Uint8Array): Uint
   if (newTurn) {
     state.hks.fill(0);
     state.hks = state.rk.slice();
-    if (state.peerKemPk !== null) {
-      const enc = ml_kem768.encapsulate(state.peerKemPk);
+    state.respondedChainId = state.recvChainId;
+    if (enc !== null && state.peerKemPk !== null) {
       kemCt = enc.cipherText;
       const rolled = rootStep(state.rk, enc.sharedSecret);
       enc.sharedSecret.fill(0);
@@ -184,11 +208,19 @@ export function ratchetEncrypt(state: RatchetState, plaintext: Uint8Array): Uint
   }
 
   // 2. Fresh offer on a new turn or every KEM_STEP_INTERVAL messages; otherwise
-  //    keep echoing an unaccepted offer so a dropped one still propagates.
+  //    keep echoing an unaccepted offer so a dropped one still propagates. A new
+  //    turn means the peer has answered (or can no longer answer) every earlier
+  //    offer, so those die; a mid-turn re-offer only retires the current one,
+  //    since the peer may be encapsulating to it right now.
   let kemPk: Uint8Array | null = null;
   if (newTurn || state.sinceOffer >= KEM_STEP_INTERVAL) {
-    if (state.sendKemSk !== null) {
-      state.sendKemSk.fill(0);
+    if (newTurn) {
+      wipeOffers(state);
+    } else if (state.sendKemSk !== null) {
+      state.staleKemSks.unshift(state.sendKemSk);
+      for (const evicted of state.staleKemSks.splice(MAX_STALE_OFFERS)) {
+        evicted.fill(0);
+      }
     }
     const keys = ml_kem768.keygen();
     state.sendKemSk = keys.secretKey;
@@ -212,7 +244,9 @@ export function ratchetEncrypt(state: RatchetState, plaintext: Uint8Array): Uint
   const header: MsgHeader = { n, pn: state.pn, kemPk, kemCt };
   const headerPlain = encodeMsgHeader(header);
   const headerNonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
-  const headerCipher = xchacha20poly1305(headerKey(state.hks), headerNonce).encrypt(headerPlain);
+  const hk = headerKey(state.hks);
+  const headerCipher = xchacha20poly1305(hk, headerNonce).encrypt(headerPlain);
+  hk.fill(0);
 
   const bodyNonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
   const bodyCipher = xchacha20poly1305(mk, bodyNonce, headerCipher).encrypt(plaintext);
@@ -249,9 +283,10 @@ export function ratchetDecrypt(state: RatchetState, body: Uint8Array): DecryptRe
 
   // A new turn is entered only via its KEM-accept (the first message carries the
   // ciphertext that rolls the root). A *later* message of a new turn arriving
-  // before that accept cannot be advanced to - the transport delivers per-sender
-  // roughly in order, so we defer it (: cross-turn reordering unsupported
-  // under header encryption). It stays queued server-side for a re-read.
+  // before that accept cannot be placed - cross-turn reordering is unsupported
+  // under header encryption - so it fails like any undecryptable message and
+  // the caller drops it. The transport delivers each sender's messages in
+  // order, so this is the rare case it reads as.
   if (usedNext && header.kemCt === null) {
     return { ok: false, reason: "decrypt-failed" };
   }
@@ -273,81 +308,136 @@ export function ratchetDecrypt(state: RatchetState, body: Uint8Array): DecryptRe
     }
   }
 
-  // Mutate a scratch copy; commit only on full success (crash/replay safety ).
-  const scratch = cloneRecvScratch(state);
-  if (usedNext) {
-    scratch.hkr.fill(0);
-    scratch.hkr = (state.nhkr as Uint8Array).slice();
-    if (scratch.nhkr !== null) {
-      scratch.nhkr.fill(0);
-      scratch.nhkr = null;
-    }
+  // A KEM-accept may answer the current offer or one retired mid-turn; ML-KEM's
+  // implicit rejection gives a wrong secret rather than an error, so the body
+  // AEAD is what tells them apart. A plain message has exactly one path.
+  const accepting = header.kemCt !== null;
+  const secrets: (Uint8Array | null)[] = accepting
+    ? [state.sendKemSk, ...state.staleKemSks].filter((sk): sk is Uint8Array => sk !== null)
+    : [null];
+  if (secrets.length === 0) {
+    return { ok: false, reason: "decrypt-failed" }; // no offer to accept
   }
+  let failure: "decrypt-failed" | "skip-overflow" = "decrypt-failed";
+  for (const sk of secrets) {
+    // Mutate a scratch copy; commit only on full success (crash/replay safety).
+    const scratch = cloneRecvScratch(state);
+    if (usedNext) {
+      scratch.hkr.fill(0);
+      scratch.hkr = (state.nhkr as Uint8Array).slice();
+      if (scratch.nhkr !== null) {
+        scratch.nhkr.fill(0);
+        scratch.nhkr = null;
+      }
+    }
+    if (sk !== null && header.kemCt !== null && !acceptKem(scratch, header.kemCt, sk, state.role)) {
+      wipeScratch(scratch);
+      continue;
+    }
+    const opened = openOnChain(scratch, header.n, framed);
+    if (!opened.ok) {
+      failure = opened.reason;
+      wipeScratch(scratch);
+      continue;
+    }
 
-  // A KEM-accept header advances the root and opens a new receiving chain.
-  if (header.kemCt !== null) {
-    if (state.sendKemSk === null) {
-      return { ok: false, reason: "decrypt-failed" }; // no offer to accept
+    // A plain message on a chain our latest turn already answered is a late
+    // straggler of the peer's previous turn: deliver it, but neither adopt
+    // its (echoed) offer nor treat it as the peer starting a new turn.
+    const straggler = !accepting && state.recvChainId <= state.respondedChainId;
+    commitRecvScratch(state, scratch);
+    if (accepting) {
+      wipeOffers(state); // answered: every outstanding offer is now spent
     }
-    // Flush the tail of the current receiving chain before switching, so any
-    // still-missing message from it can be recovered from the skip cache.
-    if (!skipTo(scratch, header.pn)) {
-      return { ok: false, reason: "skip-overflow" };
+    if (!straggler) {
+      // An offer that is not a valid ML-KEM key would make every later send
+      // throw at encapsulation, so it is ignored rather than adopted.
+      if (header.kemPk !== null && isValidKemPublicKey(header.kemPk)) {
+        if (state.peerKemPk !== null) {
+          state.peerKemPk.fill(0);
+        }
+        state.peerKemPk = header.kemPk.slice();
+      }
+      state.lastAction = "recv";
     }
-    let ss: Uint8Array;
-    try {
-      ss = ml_kem768.decapsulate(header.kemCt, state.sendKemSk);
-    } catch {
-      return { ok: false, reason: "decrypt-failed" };
-    }
-    const rolled = rootStep(scratch.rk, ss);
-    ss.fill(0);
-    scratch.rk.fill(0);
-    scratch.rk = rolled;
-    scratch.ckr?.fill(0);
-    scratch.ckr = chainFromRoot(rolled, recvDir(state.role));
-    scratch.nr = 0;
-    scratch.recvChainId += 1;
-    if (scratch.nhkr !== null) {
-      scratch.nhkr.fill(0);
-    }
-    scratch.nhkr = rolled.slice();
+    return { ok: true, plaintext: opened.plaintext };
   }
+  return { ok: false, reason: failure };
+}
 
+/** Wipe every offer secret we hold, current and retired. */
+function wipeOffers(state: RatchetState): void {
+  state.sendKemSk?.fill(0);
+  state.sendKemSk = null;
+  state.sendKemPk = null;
+  for (const sk of state.staleKemSks) {
+    sk.fill(0);
+  }
+  state.staleKemSks = [];
+}
+
+/** Roll the scratch root with the secret a KEM-accept carries and open the new
+ * receiving chain. False when decapsulation itself fails (malformed ct). */
+function acceptKem(
+  scratch: RecvScratch,
+  kemCt: Uint8Array,
+  sk: Uint8Array,
+  role: Role,
+): boolean {
+  let ss: Uint8Array;
+  try {
+    ss = ml_kem768.decapsulate(kemCt, sk);
+  } catch {
+    return false;
+  }
+  const rolled = rootStep(scratch.rk, ss);
+  ss.fill(0);
+  scratch.rk.fill(0);
+  scratch.rk = rolled;
+  scratch.ckr?.fill(0);
+  scratch.ckr = chainFromRoot(rolled, recvDir(role));
+  scratch.nr = 0;
+  scratch.recvChainId += 1;
+  // Keys cached for the chains being left can never be used again: once the
+  // header key rotates their headers are unreadable, and the cache lookup only
+  // ever names the current chain. Kept, they would pin forward secrecy open
+  // and slowly fill the MAX_SKIP budget for good.
+  for (const v of scratch.skipped.values()) {
+    v.fill(0);
+  }
+  scratch.skipped = new Map();
+  if (scratch.nhkr !== null) {
+    scratch.nhkr.fill(0);
+  }
+  scratch.nhkr = rolled.slice();
+  return true;
+}
+
+/** Advance the scratch receiving chain to message `n` and open the body. */
+function openOnChain(
+  scratch: RecvScratch,
+  n: number,
+  framed: FramedMsg,
+): { ok: true; plaintext: Uint8Array } | { ok: false; reason: "decrypt-failed" | "skip-overflow" } {
   if (scratch.ckr === null) {
     return { ok: false, reason: "decrypt-failed" };
   }
   // Already consumed in this chain and not in the skip cache: a duplicate or an
   // evicted key. Reject rather than rewind nr.
-  if (header.n < scratch.nr) {
+  if (n < scratch.nr) {
     return { ok: false, reason: "decrypt-failed" };
   }
-
-  // Skip forward to header.n, caching intermediate message keys.
-  if (!skipTo(scratch, header.n)) {
+  // Skip forward to n, caching intermediate message keys.
+  if (!skipTo(scratch, n)) {
     return { ok: false, reason: "skip-overflow" };
   }
   const step = chainStep(scratch.ckr);
   scratch.ckr.fill(0);
   scratch.ckr = step.next;
-  scratch.nr = header.n + 1;
-
+  scratch.nr = n + 1;
   const pt = tryDecryptBody(step.mk, framed);
   step.mk.fill(0);
-  if (pt === null) {
-    return { ok: false, reason: "decrypt-failed" };
-  }
-
-  // Commit: record the peer's new offer, then adopt the scratch receive fields.
-  if (header.kemPk !== null) {
-    if (state.peerKemPk !== null) {
-      state.peerKemPk.fill(0);
-    }
-    state.peerKemPk = header.kemPk.slice();
-  }
-  commitRecvScratch(state, scratch);
-  state.lastAction = "recv";
-  return { ok: true, plaintext: pt };
+  return pt === null ? { ok: false, reason: "decrypt-failed" } : { ok: true, plaintext: pt };
 }
 
 // ----- skip / scratch helpers ---------------------------------------------
@@ -378,6 +468,17 @@ function cloneRecvScratch(state: RatchetState): RecvScratch {
   };
 }
 
+/** Zeroize a scratch copy that is being discarded rather than committed. */
+function wipeScratch(scratch: RecvScratch): void {
+  scratch.rk.fill(0);
+  scratch.ckr?.fill(0);
+  scratch.hkr.fill(0);
+  scratch.nhkr?.fill(0);
+  for (const v of scratch.skipped.values()) {
+    v.fill(0);
+  }
+}
+
 function commitRecvScratch(state: RatchetState, scratch: RecvScratch): void {
   state.rk.fill(0);
   state.rk = scratch.rk;
@@ -398,14 +499,27 @@ function commitRecvScratch(state: RatchetState, scratch: RecvScratch): void {
 }
 
 /** Cache message keys nr..target-1 of the current receiving chain, so an
- * out-of-order earlier message can still be decrypted. Returns false if
- * the skip cache would exceed MAX_SKIP. */
+ * out-of-order earlier message can still be decrypted. Returns false if the
+ * gap alone exceeds MAX_SKIP: deriving that many keys is exactly the work a
+ * forged counter would force. A cache that is merely full evicts its oldest
+ * keys instead, since a message that far behind is almost certainly lost and
+ * refusing would let lost messages exhaust the cache for good. */
 function skipTo(scratch: RecvScratch, target: number): boolean {
   if (scratch.ckr === null || target <= scratch.nr) {
     return true;
   }
-  if (target - scratch.nr > MAX_SKIP || scratch.skipped.size + (target - scratch.nr) > MAX_SKIP) {
+  const gap = target - scratch.nr;
+  if (gap > MAX_SKIP) {
     return false;
+  }
+  let excess = scratch.skipped.size + gap - MAX_SKIP;
+  for (const [key, mk] of scratch.skipped) {
+    if (excess <= 0) {
+      break;
+    }
+    mk.fill(0);
+    scratch.skipped.delete(key); // Map iteration order is insertion order: oldest first
+    excess -= 1;
   }
   for (let i = scratch.nr; i < target; i += 1) {
     const step = chainStep(scratch.ckr);
@@ -427,11 +541,14 @@ interface FramedMsg {
 }
 
 function tryReadHeader(root: Uint8Array, framed: FramedMsg): MsgHeader | null {
+  const hk = headerKey(root);
   let plain: Uint8Array;
   try {
-    plain = xchacha20poly1305(headerKey(root), framed.headerNonce).decrypt(framed.headerCipher);
+    plain = xchacha20poly1305(hk, framed.headerNonce).decrypt(framed.headerCipher);
   } catch {
     return null;
+  } finally {
+    hk.fill(0);
   }
   return decodeMsgHeader(plain);
 }

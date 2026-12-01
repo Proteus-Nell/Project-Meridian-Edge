@@ -220,7 +220,7 @@ function migrateLegacyOverrides(
   scheme: string,
   raw: Record<string, unknown> | undefined,
 ): { scheme: string; customSchemes: CustomScheme[] } | null {
-  if (raw === undefined) {
+  if (typeof raw !== "object" || raw === null) {
     return null;
   }
   const base = isSchemeName(scheme) ? scheme : DEFAULT_SCHEME;
@@ -250,24 +250,26 @@ export class StoreLockedError extends Error {
   }
 }
 
-function request<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("indexeddb error"));
-  });
-}
-
 function deriveKek(passphrase: string, salt: Uint8Array, params: Argon2Params): Uint8Array {
-  return argon2id(new TextEncoder().encode(passphrase), salt, {
-    m: params.mKib,
-    t: params.t,
-    p: params.p,
-    dkLen: DEK_BYTES,
-  });
+  const secret = new TextEncoder().encode(passphrase);
+  try {
+    return argon2id(secret, salt, {
+      m: params.mKib,
+      t: params.t,
+      p: params.p,
+      dkLen: DEK_BYTES,
+    });
+  } finally {
+    secret.fill(0);
+  }
 }
 
 export class KeyStore {
   private dek: Uint8Array | null = null;
+  /** Every write and delete runs after the one issued before it, so the store
+   * commits mutations in call order: two saves of one record can never land
+   * newest-first and leave the older snapshot behind. */
+  private mutations: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly dbName: string = "meridian-edge",
@@ -286,29 +288,59 @@ export class KeyStore {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        // Step aside for a deleteDatabase (/wipe, from this or another tab)
+        // instead of blocking it.
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
       req.onerror = () => reject(req.error ?? new Error("indexeddb open failed"));
     });
   }
 
-  private async readRaw(key: string): Promise<unknown> {
+  /** Run one transaction and resolve only once it has COMMITTED. A request's
+   * success event means only that the operation was queued; the commit can
+   * still fail (quota, I/O) and abort, and a write-ahead that quietly did not
+   * land is worse than one that fails loudly. `fn` issues the requests and
+   * returns a reader for the result, called after the commit. */
+  private async transact<T>(
+    mode: IDBTransactionMode,
+    fn: (store: IDBObjectStore) => () => T,
+  ): Promise<T> {
     const db = await this.openDb();
     try {
-      const tx = db.transaction(STORE_NAME, "readonly");
-      return await request(tx.objectStore(STORE_NAME).get(key));
+      return await new Promise<T>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, mode);
+        const read = fn(tx.objectStore(STORE_NAME));
+        tx.oncomplete = () => resolve(read());
+        tx.onabort = () => reject(tx.error ?? new Error("indexeddb transaction aborted"));
+      });
     } finally {
       db.close();
     }
   }
 
-  private async writeRaw(key: string, value: unknown): Promise<void> {
-    const db = await this.openDb();
-    try {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      await request(tx.objectStore(STORE_NAME).put(value, key));
-    } finally {
-      db.close();
-    }
+  private enqueueMutation<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.mutations.then(op, op);
+    this.mutations = run.catch(() => undefined);
+    return run;
+  }
+
+  private async readRaw(key: string): Promise<unknown> {
+    return this.transact("readonly", (store) => {
+      const req = store.get(key);
+      return () => req.result as unknown;
+    });
+  }
+
+  private writeRaw(key: string, value: unknown): Promise<void> {
+    return this.enqueueMutation(() =>
+      this.transact("readwrite", (store) => {
+        store.put(value, key);
+        return () => undefined;
+      }),
+    );
   }
 
   async exists(): Promise<boolean> {
@@ -337,7 +369,9 @@ export class KeyStore {
           colorOverrides?: Record<string, unknown>;
         }
       | undefined;
-    if (raw === undefined) {
+    // Anything but an object (a hand-edited null, say) degrades to defaults
+    // rather than throwing on the first field read.
+    if (typeof raw !== "object" || raw === null) {
       return DEFAULT_PREFS;
     }
     const mask = raw.secretMask === "asterisk" ? "asterisk" : "hidden";
@@ -521,16 +555,21 @@ export class KeyStore {
     const meta = await this.readMeta();
     const record = meta.duress ?? decoyDuress();
     const kek = deriveKek(passphrase, record.salt, meta.params);
+    let padded: Uint8Array;
     try {
-      return unpadDuressPayload(
-        xchacha20poly1305(kek, record.nonce, new TextEncoder().encode(DURESS_AD)).decrypt(
-          record.ct,
-        ),
+      padded = xchacha20poly1305(kek, record.nonce, new TextEncoder().encode(DURESS_AD)).decrypt(
+        record.ct,
       );
     } catch {
       return null;
     } finally {
       kek.fill(0);
+    }
+    // The padded plaintext holds the same secret the returned slice does.
+    try {
+      return unpadDuressPayload(padded);
+    } finally {
+      padded.fill(0);
     }
   }
 
@@ -557,16 +596,25 @@ export class KeyStore {
   }
 
   async getBytes(key: string): Promise<Uint8Array | null> {
-    const dek = this.requireDek();
+    this.requireDek();
     const record = (await this.readRaw(key)) as WrappedRecord | undefined;
     if (record === undefined) {
       return null;
     }
+    // Re-read after the await: a lock() that ran meanwhile zeroed the buffer a
+    // captured reference would still point at, and decrypting with it fails as
+    // a bare AEAD error instead of the StoreLockedError it really is.
+    const dek = this.requireDek();
     return xchacha20poly1305(dek, record.nonce, new TextEncoder().encode(key)).decrypt(record.ct);
   }
 
   async putJson(key: string, value: unknown): Promise<void> {
-    await this.putBytes(key, new TextEncoder().encode(JSON.stringify(value)));
+    const plain = new TextEncoder().encode(JSON.stringify(value));
+    try {
+      await this.putBytes(key, plain);
+    } finally {
+      plain.fill(0); // records hold key material; the plaintext copy goes
+    }
   }
 
   async getJson<T>(key: string): Promise<T | null> {
@@ -574,30 +622,30 @@ export class KeyStore {
     if (bytes === null) {
       return null;
     }
-    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+    try {
+      return JSON.parse(new TextDecoder().decode(bytes)) as T;
+    } finally {
+      bytes.fill(0);
+    }
   }
 
-  async deleteKey(key: string): Promise<void> {
-    const db = await this.openDb();
-    try {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      await request(tx.objectStore(STORE_NAME).delete(key));
-    } finally {
-      db.close();
-    }
+  deleteKey(key: string): Promise<void> {
+    return this.enqueueMutation(() =>
+      this.transact("readwrite", (store) => {
+        store.delete(key);
+        return () => undefined;
+      }),
+    );
   }
 
   async listKeys(prefix: string): Promise<string[]> {
-    const db = await this.openDb();
-    try {
-      const tx = db.transaction(STORE_NAME, "readonly");
-      const keys = await request(tx.objectStore(STORE_NAME).getAllKeys());
-      return keys
-        .filter((k): k is string => typeof k === "string")
-        .filter((k) => k !== META_KEY && k !== PREFS_KEY && k.startsWith(prefix));
-    } finally {
-      db.close();
-    }
+    const keys = await this.transact("readonly", (store) => {
+      const req = store.getAllKeys();
+      return () => req.result;
+    });
+    return keys
+      .filter((k): k is string => typeof k === "string")
+      .filter((k) => k !== META_KEY && k !== PREFS_KEY && k.startsWith(prefix));
   }
 
   /** Verifies the old passphrase, then re-wraps the DEK only. The duress
@@ -630,25 +678,35 @@ export class KeyStore {
   /** Best-effort overwrite of every record, then database deletion (/wipe). */
   async wipe(): Promise<void> {
     this.lock();
-    const db = await this.openDb();
-    try {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      const keys = await request(store.getAllKeys());
-      for (const key of keys) {
-        await request(store.put(crypto.getRandomValues(new Uint8Array(64)), key));
-      }
-      for (const key of keys) {
-        await request(store.delete(key));
-      }
-    } finally {
-      db.close();
-    }
-    await new Promise<void>((resolve, reject) => {
-      const req = this.idb.deleteDatabase(this.dbName);
-      req.onsuccess = () => resolve();
-      req.onblocked = () => resolve();
-      req.onerror = () => reject(req.error ?? new Error("delete failed"));
+    await this.enqueueMutation(async () => {
+      const keys = await this.transact("readonly", (store) => {
+        const req = store.getAllKeys();
+        return () => req.result;
+      });
+      // The overwrite commits on its own before anything is deleted: inside one
+      // transaction the engine is free to fold a put followed by a delete of the
+      // same key into the delete alone, and skip the overwrite entirely.
+      await this.transact("readwrite", (store) => {
+        for (const key of keys) {
+          store.put(crypto.getRandomValues(new Uint8Array(64)), key);
+        }
+        return () => undefined;
+      });
+      await this.transact("readwrite", (store) => {
+        for (const key of keys) {
+          store.delete(key);
+        }
+        return () => undefined;
+      });
+      // Resolved on success only. A blocked delete is still pending, not done,
+      // and every connection this store opens closes itself on versionchange,
+      // so the block clears; reporting completion early would let a caller
+      // tell the user the store is gone while it still exists.
+      await new Promise<void>((resolve, reject) => {
+        const req = this.idb.deleteDatabase(this.dbName);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error ?? new Error("delete failed"));
+      });
     });
   }
 }

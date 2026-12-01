@@ -55,7 +55,11 @@ export async function purgeExpired(x: ExecutorInternals): Promise<void> {
   // sent from here and on records written before it existed, where `ts` is the
   // arrival time and the fallback is exact.
   const expired = (record: { ts: number; receivedAt?: number; tmrExpiresAt?: number }): boolean => {
-    const timerExpired = record.tmrExpiresAt !== undefined && now >= record.tmrExpiresAt;
+    // Only a real number is a deadline. A record whose deadline overflowed to
+    // Infinity was stored as null, and null >= 0 would sweep it on arrival.
+    const deadline: unknown = record.tmrExpiresAt;
+    const timerExpired =
+      typeof deadline === "number" && Number.isFinite(deadline) && now >= deadline;
     const heldSince = record.receivedAt ?? record.ts;
     return timerExpired || (cap !== null && now >= heldSince + cap * 1000);
   };
@@ -130,7 +134,7 @@ export async function doTimer(
     );
     return;
   }
-  await sendRatchetMessage(x, updated, stored, null);
+  await sendRatchetMessage(x, updated, null);
 }
 
 /** `/purge set <duration|off>`: local retention cap, never transmitted. */
@@ -250,8 +254,13 @@ export async function doDelete(
   let signalled = 0;
   let unreachable = victims.length;
   for (const [uid, mids] of midsByUid) {
-    if (await requestPeerDeletion(x, uid, mids, silent)) {
-      signalled += mids.length;
+    // One peer's failure (offline, rate limited) must not abandon the rest,
+    // skip the redraw below, or print an error a silent /delete promised not
+    // to; it just counts that peer's ids as unreachable.
+    try {
+      signalled += await requestPeerDeletion(x, uid, mids, silent);
+    } catch {
+      // counted as unreachable below
     }
   }
   unreachable -= signalled;
@@ -291,25 +300,38 @@ async function collectOwnOutgoing(
   return out;
 }
 
-/** Push a cooperative delete directive to `uid` over the ratchet: the peer
- * removes the named messages they received from us. Returns false (caller
- * treats the ids as unreachable) when there is no live session or the
- * conversation is key-change-blocked. */
+/** Ids per delete directive. Each is 32 hex characters, so this keeps one
+ * directive far below the envelope cap; a whole-history /delete purge splits
+ * into as many directives as it needs instead of failing as too large. */
+const DELETE_IDS_PER_MESSAGE = 500;
+
+/** Push cooperative delete directives to `uid` over the ratchet: the peer
+ * removes the named messages they received from us. Returns how many ids
+ * were sent; the rest are unreachable (no live session, no token, or a
+ * key-change block, none of which is reported here so /s stays silent). */
 async function requestPeerDeletion(
   x: ExecutorInternals,
   uid: string,
   mids: readonly string[],
   silent: boolean,
-): Promise<boolean> {
+): Promise<number> {
   const contact = findContactByUid(x, uid);
-  if (contact === null || contact.keyChangeBlocked) {
-    return false;
+  if (contact === null || contact.keyChangeBlocked || x.token === null) {
+    return 0;
   }
   const stored = await x.store.getJson<StoredSession>(`session/${uid}`);
   if (stored === null) {
-    return false;
+    return 0;
   }
-  return sendRatchetMessage(x, contact, stored, null, { deletes: mids, deleteSilent: silent });
+  let sent = 0;
+  for (let i = 0; i < mids.length; i += DELETE_IDS_PER_MESSAGE) {
+    const chunk = mids.slice(i, i + DELETE_IDS_PER_MESSAGE);
+    if (!(await sendRatchetMessage(x, contact, null, { deletes: chunk, deleteSilent: silent }))) {
+      break;
+    }
+    sent += chunk.length;
+  }
+  return sent;
 }
 
 /** A peer asked us to delete messages they had sent us (a). Remove

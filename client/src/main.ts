@@ -221,15 +221,27 @@ shell.attach();
 
 // Keep typing focused on the command line. The transcript is read-only, but a
 // click on it (to select/scroll) can move focus there; refocus on the next key
-// unless the user is selecting text in the input area.
+// that is actually typing. Keys that belong where focus already is are left
+// alone: a chord (Ctrl/Cmd+C copying a transcript selection, which would
+// otherwise turn into ^C on the command line), a bare modifier, Tab (moving
+// between controls), and any key aimed at a focused button (Enter or Space
+// activating a copy button).
 const commandLineEl = mount("command-line");
+const FOCUS_NEUTRAL_KEYS = new Set(["Control", "Meta", "Alt", "Shift", "Tab", "Escape"]);
 inputTerm.focus();
 document.addEventListener(
   "keydown",
-  () => {
-    if (!commandLineEl.contains(document.activeElement)) {
-      inputTerm.focus();
+  (e: KeyboardEvent) => {
+    if (commandLineEl.contains(document.activeElement)) {
+      return;
     }
+    if (e.ctrlKey || e.metaKey || e.altKey || FOCUS_NEUTRAL_KEYS.has(e.key)) {
+      return;
+    }
+    if (document.activeElement instanceof HTMLButtonElement) {
+      return;
+    }
+    inputTerm.focus();
   },
   true,
 );

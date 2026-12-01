@@ -7,7 +7,6 @@ import { toBase64 } from "../../util/base64";
 import * as api from "../../net/api";
 import { ApiError } from "../../net/api";
 import { computeSafetyNumber, formatSafetyNumber } from "../../crypto/safetynumber";
-import { verifyBundle } from "../../crypto/kx";
 import {
   pinKey,
   refreshChatContext,
@@ -16,7 +15,7 @@ import {
   saveContacts,
 } from "./context";
 import type { ExecutorInternals } from "./context";
-import { wireToBundle } from "./records";
+import { verifiedBundle } from "./records";
 import type { Contact } from "./records";
 
 export async function doVerify(x: ExecutorInternals, alias: string): Promise<void> {
@@ -42,8 +41,8 @@ export async function doVerify(x: ExecutorInternals, alias: string): Promise<voi
     }
     throw err;
   }
-  const bundle = wireToBundle(wire);
-  if (!verifyBundle(bundle)) {
+  const bundle = verifiedBundle(wire);
+  if (bundle === null) {
     x.renderer.event(
       "security",
       `Prekey bundle signature verification FAILED for ${contact.alias}. The server may be tampering.`,
@@ -74,6 +73,10 @@ export async function doVerify(x: ExecutorInternals, alias: string): Promise<voi
 }
 
 export async function doVerified(x: ExecutorInternals, alias: string): Promise<void> {
+  if (!x.store.isUnlocked()) {
+    x.renderer.error("E403");
+    return;
+  }
   const contact = resolveContact(x, alias);
   if (contact === null) {
     x.renderer.error("E501", alias);
@@ -97,6 +100,10 @@ export async function doVerified(x: ExecutorInternals, alias: string): Promise<v
 }
 
 export async function doAck(x: ExecutorInternals, alias: string): Promise<void> {
+  if (!x.store.isUnlocked()) {
+    x.renderer.error("E403");
+    return;
+  }
   const contact = resolveContact(x, alias);
   if (contact === null) {
     x.renderer.error("E501", alias);
@@ -137,7 +144,7 @@ export async function handleKeyChange(
   };
   x.contacts.set(contact.alias, updated);
   await saveContacts(x);
-  await x.store.deleteKey(`session/${contact.uid}`);
+  await x.withSessionLock(() => x.store.deleteKey(`session/${contact.uid}`));
   refreshChatContext(x);
   await refreshEmblemState(x);
   x.renderer.event(

@@ -29,6 +29,9 @@ export const ML_KEM_768_CT_BYTES = 1088;
 // Server payload cap.
 export const MAX_PAYLOAD_BYTES = 65536;
 
+// Most message ids one ack may name (server: AckRequest, WS ack frame).
+export const ACK_MAX_IDS = 256;
+
 // Recovery codes: 80 bits, Crockford Base32, 16 chars.
 export const RECOVERY_CODE_CHARS = 16;
 

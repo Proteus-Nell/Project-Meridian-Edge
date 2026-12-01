@@ -8,8 +8,8 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 
 import * as api from "../../net/api";
 import { ApiError } from "../../net/api";
-import { initiateKx, respondKx, verifyBundle } from "../../crypto/kx";
-import type { Bundle, PrekeyLookup, PrekeySecret } from "../../crypto/kx";
+import { initiateKx, respondKx } from "../../crypto/kx";
+import type { PrekeyLookup, PrekeySecret } from "../../crypto/kx";
 import { ratchetDecrypt, ratchetEncrypt } from "../../crypto/ratchet";
 import {
   decodeMsgEnvelope,
@@ -18,6 +18,7 @@ import {
   ENVELOPE_TYPE_MSG,
 } from "../../crypto/envelope";
 import { MAX_PAYLOAD_BYTES } from "../../crypto/constants";
+import { StoreLockedError } from "../../crypto/store";
 import { fromBase64, toBase64 } from "../../util/base64";
 import { formatUid, normalizeUid } from "../parser";
 import {
@@ -29,7 +30,7 @@ import {
 } from "./context";
 import type { ExecutorInternals } from "./context";
 import { decodeAppPayload, decodeGroupEnvelope, encodeAppPayload } from "./payload";
-import type { GroupAction, GroupEnvelope } from "./payload";
+import type { AppPayload, GroupAction, GroupEnvelope } from "./payload";
 import {
   GROUP_MSG_PREFIX,
   applyAnnouncedChange,
@@ -38,13 +39,14 @@ import {
   uniqueGroupName,
   warnOnRosterDivergence,
 } from "./groups";
+import { MAX_GROUP_MEMBERS } from "./payload";
 import type { Group } from "./groups";
 import {
   deserializeRatchet,
   serializeRatchet,
   serializeSession,
   stampIncoming,
-  wireToBundle,
+  verifiedBundle,
 } from "./records";
 import type {
   Contact,
@@ -58,6 +60,7 @@ import type {
 } from "./records";
 import { handleKeyChange } from "./trust";
 import { applyIncomingDeletion, applyIncomingTimer, purgeExpired } from "./lifecycle";
+import { refreshChatContext } from "./context";
 import { renderHome } from "./views";
 
 /** Send one already-echoed outgoing message to `target`, then mark that row
@@ -138,6 +141,11 @@ export async function fanOutToGroup(
     subject,
   };
   const targets = (recipients ?? group.members).filter((uid) => uid !== x.identity?.uid);
+  // Checked once here: each leg would otherwise print the same E201 again.
+  if (x.identity === null || x.token === null) {
+    x.renderer.error("E201");
+    return { delivered: 0, failed: targets.map((uid) => findContactByUid(x, uid)?.alias ?? formatUid(uid)) };
+  }
 
   const send = async (uid: string): Promise<string | null> => {
     const contact = findContactByUid(x, uid);
@@ -155,7 +163,7 @@ export async function fanOutToGroup(
       const ok =
         stored === null
           ? await sendFirstMessage(x, contact, text ?? "", envelope)
-          : await sendRatchetMessage(x, contact, stored, text, { group: envelope });
+          : await sendRatchetMessage(x, contact, text, { group: envelope });
       return ok ? null : contact.alias;
     } catch (err) {
       // One member's network failure must not abandon the rest of the fan-out.
@@ -163,6 +171,12 @@ export async function fanOutToGroup(
       // on by waiting, and it clears for that member alone.
       if (err instanceof ApiError && err.queueFull) {
         return `${contact.alias} (too many messages waiting for them on the server)`;
+      }
+      if (err instanceof ApiError && err.status === 429) {
+        return `${contact.alias} (rate limited, try again in a minute)`;
+      }
+      if (err instanceof StoreLockedError) {
+        return `${contact.alias} (store locked)`;
       }
       return contact.alias;
     }
@@ -205,7 +219,7 @@ export async function sendFirstMessage(
   }
   const existing = await x.store.getJson<StoredSession>(`session/${target.uid}`);
   if (existing !== null) {
-    return sendRatchetMessage(x, target, existing, text, group === null ? undefined : { group });
+    return sendRatchetMessage(x, target, text, group === null ? undefined : { group });
   }
 
   let wire: api.WireBundle;
@@ -218,11 +232,15 @@ export async function sendFirstMessage(
     }
     throw err;
   }
-  const bundle = wireToBundle(wire);
-
   // Spec 3.1: verify both prekey signatures against IK_B; abort loudly on
-  // failure, never proceed, never retry silently.
-  if (!verifyBundleOrWarn(x, target, bundle)) {
+  // failure, never proceed, never retry silently. A bundle that does not even
+  // decode is the same tampering signal, not a generic error.
+  const bundle = verifiedBundle(wire);
+  if (bundle === null) {
+    x.renderer.event(
+      "security",
+      `Prekey bundle signature verification FAILED for ${target.alias}. The server may be tampering, so the send was aborted.`,
+    );
     return false;
   }
   const bundleIk = toBase64(bundle.ikPub);
@@ -264,9 +282,18 @@ export async function sendFirstMessage(
     ),
   );
   const { envelope, session } = initiateKx(x.identity.pub, x.identity.sec, bundle, payload);
+  if (envelope.length > MAX_PAYLOAD_BYTES) {
+    // Refused here with the real reason, rather than sent for the server to
+    // reject as a generic network failure.
+    session.rk.fill(0);
+    session.transcript.fill(0);
+    x.renderer.error("E504");
+    return false;
+  }
   await api.sendMessage(x.token, target.uid, envelope);
 
-  await x.store.putJson(`session/${target.uid}`, serializeSession(session, timestamp));
+  const established = serializeSession(session, timestamp);
+  await x.withSessionLock(() => x.store.putJson(`session/${target.uid}`, established));
   // A group send stores its copy once, under the group, rather than once per
   // member: the fan-out is a transport detail, not six conversations.
   if (group === null) {
@@ -289,26 +316,19 @@ export async function sendFirstMessage(
   return true;
 }
 
-function verifyBundleOrWarn(x: ExecutorInternals, target: Contact, bundle: Bundle): boolean {
-  if (verifyBundle(bundle)) {
-    return true;
-  }
-  x.renderer.event(
-    "security",
-    `Prekey bundle signature verification FAILED for ${target.alias}. The server may be tampering, so the send was aborted.`,
-  );
-  return false;
-}
-
 /** Send a subsequent message through the KEM double-ratchet. The
  * ratchet state is advanced, persisted write-ahead (so a failed send never
  * risks key reuse), and only then transmitted. The MSG envelope is opaque: it
  * carries no sender identity, so the recipient locates the session by trial
- * decryption. */
+ * decryption.
+ *
+ * The session is read, advanced and written back under the session lock, so a
+ * receive running on the other lane can never interleave with it: two writers
+ * each holding their own copy would otherwise drop one side's advance, which
+ * reuses a message key or loses a KEM offer the peer is about to answer. */
 export async function sendRatchetMessage(
   x: ExecutorInternals,
   target: Contact,
-  stored: StoredSession,
   text: string | null,
   control?: {
     readonly deletes?: readonly string[];
@@ -320,7 +340,6 @@ export async function sendRatchetMessage(
     x.renderer.error("E201");
     return false;
   }
-  const ratchet = deserializeRatchet(stored.ratchet);
   // A real message gets a fresh shared id so the peer stores it under the
   // same handle we do and a later /delete can name it on both sides.
   const mid = text !== null ? newMessageId() : null;
@@ -342,19 +361,29 @@ export async function sendRatchetMessage(
     deleteSilent: control?.deleteSilent ?? false,
     group: control?.group ?? null,
   });
-  const body = ratchetEncrypt(ratchet, payload);
-  const envelope = encodeMsgEnvelope(body);
-  if (envelope.length > MAX_PAYLOAD_BYTES) {
+  const key = `session/${target.uid}`;
+  const envelope = await x.withSessionLock(async () => {
+    const stored = await x.store.getJson<StoredSession>(key);
+    if (stored === null) {
+      return null; // torn down (removal, key change) since the caller looked
+    }
+    const ratchet = deserializeRatchet(stored.ratchet);
+    const framed = encodeMsgEnvelope(ratchetEncrypt(ratchet, payload));
+    if (framed.length > MAX_PAYLOAD_BYTES) {
+      return "too-large" as const; // the advance is discarded with the copy
+    }
+    // Write-ahead the advanced ratchet before the send: the message key is
+    // already consumed, so persisting first prevents any reuse if it fails.
+    await x.store.putJson(key, { ...stored, ratchet: serializeRatchet(ratchet) });
+    return framed;
+  });
+  if (envelope === null) {
+    return false;
+  }
+  if (envelope === "too-large") {
     x.renderer.error("E504");
     return false;
   }
-  // Write-ahead the advanced ratchet before the send: the message
-  // key is already consumed, so persisting first prevents any reuse if the
-  // send fails.
-  await x.store.putJson(`session/${target.uid}`, {
-    ...stored,
-    ratchet: serializeRatchet(ratchet),
-  });
   await api.sendMessage(x.token, target.uid, envelope);
   // A real message is recorded at rest; the delivery tick and "sent" status
   // are raised by the caller. A pure timer/delete-control message carries no
@@ -392,10 +421,13 @@ export async function recordMessage(
   mid: string | null = null,
 ): Promise<void> {
   const timerSeconds = findContactByUid(x, uid)?.timerSeconds ?? null;
+  const deadline = timerSeconds === null ? null : at.receivedAt + timerSeconds * 1000;
+  // A non-finite deadline would serialize as null, which the purge reads as
+  // already expired; no deadline at all is the safe reading of a bad timer.
   const base: StoredMessage =
-    timerSeconds === null
+    deadline === null || !Number.isFinite(deadline)
       ? { dir, text, ts: at.ts }
-      : { dir, text, ts: at.ts, tmrExpiresAt: at.receivedAt + timerSeconds * 1000 };
+      : { dir, text, ts: at.ts, tmrExpiresAt: deadline };
   // Written only when it says something `ts` does not, so an ordinary send and
   // a message delivered the moment it was sent keep the shape they always had.
   const stamped: StoredMessage =
@@ -451,6 +483,9 @@ export function deliverIncomingGroup(
   text: string,
   at: number,
 ): void {
+  if (!x.store.isUnlocked()) {
+    return; // locked while this message was being stored: keep it off the screen
+  }
   if (x.activeGroup?.gid === group.gid) {
     x.renderer.peerMessage(`${group.name}/${senderLabel}`, text, at);
     return;
@@ -463,7 +498,7 @@ export function deliverIncomingGroup(
     x.chrome.notifyMessage();
   }
   if (x.active === null && x.activeGroup === null) {
-    x.enqueueRender(() => renderHome(x));
+    x.enqueueRender((stale) => renderHome(x, stale));
   }
 }
 
@@ -492,6 +527,9 @@ export function deliverIncoming(
   text: string,
   at: number,
 ): void {
+  if (!x.store.isUnlocked()) {
+    return; // locked while this message was being stored: keep it off the screen
+  }
   if (isActiveConversation(x, uid)) {
     x.renderer.peerMessage(label, text, at);
     return;
@@ -503,8 +541,9 @@ export function deliverIncoming(
   if (x.notify) {
     x.chrome.notifyMessage();
   }
-  if (x.active === null) {
-    x.enqueueRender(() => renderHome(x));
+  // Only the home dashboard is redrawn; a focused group is a conversation too.
+  if (x.active === null && x.activeGroup === null) {
+    x.enqueueRender((stale) => renderHome(x, stale));
   }
 }
 
@@ -569,10 +608,16 @@ export async function processEnvelope(
     return "ack";
   }
 
-  // Spec 3.7: delete the consumed OPK secret immediately.
-  if (result.consumedOpkStoreKey !== null) {
-    await x.store.deleteKey(result.consumedOpkStoreKey);
-  }
+  // Spec 3.7: the consumed OPK secret is deleted as soon as this handshake's
+  // outcome is committed - a persisted session or held request, or a definite
+  // discard. Not before: a lock or wipe partway leaves the message queued for
+  // the next login, which can only answer it while the secret still exists.
+  const burnOpk = async (): Promise<"ack"> => {
+    if (result.consumedOpkStoreKey !== null) {
+      await x.store.deleteKey(result.consumedOpkStoreKey);
+    }
+    return "ack";
+  };
 
   let senderUid: string | null = null;
   let text: string | null = null;
@@ -608,9 +653,14 @@ export async function processEnvelope(
   } catch {
     // fall through to the discard below
   }
-  if (senderUid === null || text === null) {
+  // A group notice with no text of its own (an invite) still carries an empty
+  // m, for peers that refuse a first message without one; it is not a message.
+  if (group !== null && text === "") {
+    text = null;
+  }
+  if (senderUid === null || (text === null && group === null)) {
     x.renderer.discarded("E506");
-    return "ack";
+    return burnOpk();
   }
 
   const senderIkB64 = toBase64(result.senderIk);
@@ -632,7 +682,7 @@ export async function processEnvelope(
           "security",
           `A message claiming to be ${contact.alias} used the new, unconfirmed key, so it was DISCARDED.`,
         );
-        return "ack";
+        return burnOpk();
       }
     } else if (contact.ik === null) {
       x.contacts.set(contact.alias, pinKey(x, contact, senderIkB64));
@@ -643,10 +693,9 @@ export async function processEnvelope(
     // the message's time, not the handshake's - it seeds the monotonicity floor
     // for the ratchet messages that follow, which would otherwise be free to
     // claim a time below the very message that opened the session.
-    await x.store.putJson(`session/${senderUid}`, {
-      ...serializeSession(result.session, receivedAt),
-      lastTs: at.ts,
-    });
+    const established = { ...serializeSession(result.session, receivedAt), lastTs: at.ts };
+    await x.withSessionLock(() => x.store.putJson(`session/${senderUid}`, established));
+    await burnOpk();
     // Raised before either delivery path, not after one of them. The session
     // has already been persisted with its weakened property whatever the
     // message turns out to be, so the warning belongs to the handshake rather
@@ -665,12 +714,17 @@ export async function processEnvelope(
     // envelope can arrive right here, on the handshake itself, and not only
     // over an already-established ratchet. Route it exactly like the ratchet
     // path does rather than flattening add/remove/invite into plain text.
+    if (x.epoch !== epoch) {
+      return "ack"; // session kept; nothing more is shown on a torn-down screen
+    }
     if (group !== null) {
       await applyIncomingGroup(x, senderUid, contact.alias, group, text, at);
       return "ack";
     }
-    await recordMessage(x, senderUid, "in", text, at, mid);
-    deliverIncoming(x, senderUid, contact.alias, text, at.ts);
+    if (text !== null) {
+      await recordMessage(x, senderUid, "in", text, at, mid);
+      deliverIncoming(x, senderUid, contact.alias, text, at.ts);
+    }
     return "ack";
   }
 
@@ -686,14 +740,14 @@ export async function processEnvelope(
         "security",
         "The sender's identity does not match its claimed UID, so the message was DISCARDED.",
       );
-      return "ack";
+      return burnOpk();
     }
   } catch {
     if (x.epoch !== epoch) {
       return "skip";
     }
     x.renderer.discarded("E508");
-    return "ack";
+    return burnOpk();
   }
   const pending: PendingRequest = {
     text,
@@ -706,6 +760,7 @@ export async function processEnvelope(
     mid,
   };
   await x.store.putJson(`pending/${senderUid}`, pending);
+  await burnOpk();
   await refreshEmblemState(x); // an unread request now awaits /add
   x.renderer.event(
     "warning",
@@ -729,81 +784,110 @@ export async function processRatchetMessage(
     return "ack";
   }
   const epoch = x.epoch;
-  for (const key of await x.store.listKeys("session/")) {
-    if (x.epoch !== epoch || x.identity === null) {
-      return "skip"; // locked out / wiped mid-scan
+  // The whole trial decryption and its write-back hold the session lock, so a
+  // send on the command lane cannot read a session between our read and our
+  // write and then overwrite the advance this receive made (or the reverse).
+  type Opened =
+    | { readonly kind: "skip" }
+    | { readonly kind: "none" }
+    | { readonly kind: "unparsable" }
+    | {
+        readonly kind: "ok";
+        readonly uid: string;
+        readonly payload: AppPayload;
+        readonly at: MessageInstant;
+      };
+  const opened = await x.withSessionLock(async (): Promise<Opened> => {
+    for (const key of await x.store.listKeys("session/")) {
+      if (x.epoch !== epoch || x.identity === null) {
+        return { kind: "skip" }; // locked out / wiped mid-scan
+      }
+      const stored = await x.store.getJson<StoredSession>(key);
+      if (stored === null) {
+        continue;
+      }
+      const ratchet = deserializeRatchet(stored.ratchet);
+      // Where this session's receive frontier stood before the decrypt, since
+      // ratchetDecrypt advances the state in place on success. Comparing after
+      // tells us whether this message extended the frontier or was served from
+      // the skipped-key cache, which is the difference between "the newest
+      // thing this peer has said" and "one that arrived late".
+      const frontier = { chainId: ratchet.recvChainId, nr: ratchet.nr };
+      const result = ratchetDecrypt(ratchet, body);
+      if (!result.ok) {
+        continue; // not this session (or out-of-order/duplicate): leave it untouched
+      }
+      const uid = key.slice("session/".length);
+      const receivedAt = x.now();
+      if (x.epoch !== epoch) {
+        return { kind: "skip" }; // torn down while decrypting; leave queued server-side
+      }
+      const payload = decodeAppPayload(result.plaintext);
+      if (payload === null) {
+        // The advanced ratchet is still persisted: the message key is spent
+        // whether or not what it protected parsed, and dropping the advance
+        // would leave this session a step behind the peer.
+        await x.store.putJson(key, { ...stored, ratchet: serializeRatchet(ratchet) });
+        return { kind: "unparsable" };
+      }
+      // Only a message that moved the frontier gets the monotonicity floor, and
+      // only such a message raises it. A late one is bounded by the global
+      // clamp alone, which is the honest limit here: we can say it belongs
+      // before the messages that overtook it, but not how far before.
+      const extendsFrontier =
+        ratchet.recvChainId > frontier.chainId ||
+        (ratchet.recvChainId === frontier.chainId && ratchet.nr > frontier.nr);
+      const at = stampIncoming(
+        payload.sentAt,
+        receivedAt,
+        extendsFrontier ? (stored.lastTs ?? null) : null,
+      );
+      await x.store.putJson(key, {
+        ...stored,
+        ratchet: serializeRatchet(ratchet),
+        ...(extendsFrontier ? { lastTs: at.ts } : {}),
+      });
+      return { kind: "ok", uid, payload, at };
     }
-    const stored = await x.store.getJson<StoredSession>(key);
-    if (stored === null) {
-      continue;
-    }
-    const ratchet = deserializeRatchet(stored.ratchet);
-    // Where this session's receive frontier stood before the decrypt, since
-    // ratchetDecrypt advances the state in place on success. Comparing after
-    // tells us whether this message extended the frontier or was served from
-    // the skipped-key cache, which is the difference between "the newest thing
-    // this peer has said" and "one that arrived late".
-    const frontier = { chainId: ratchet.recvChainId, nr: ratchet.nr };
-    const result = ratchetDecrypt(ratchet, body);
-    if (!result.ok) {
-      continue; // not this session (or out-of-order/duplicate): leave it untouched
-    }
-    const uid = key.slice("session/".length);
-    const receivedAt = x.now();
-    if (x.epoch !== epoch) {
-      return "skip"; // torn down while decrypting; leave queued server-side
-    }
-    const payload = decodeAppPayload(result.plaintext);
-    if (payload === null) {
-      // The advanced ratchet is still persisted: the message key is spent
-      // whether or not what it protected parsed, and dropping the advance
-      // would leave this session a step behind the peer.
-      await x.store.putJson(key, { ...stored, ratchet: serializeRatchet(ratchet) });
-      x.renderer.discarded("E506");
-      return "ack";
-    }
-    // Only a message that moved the frontier gets the monotonicity floor, and
-    // only such a message raises it. A late one is bounded by the global clamp
-    // alone, which is the honest limit here: we can say it belongs before the
-    // messages that overtook it, but not how far before.
-    const extendsFrontier =
-      ratchet.recvChainId > frontier.chainId ||
-      (ratchet.recvChainId === frontier.chainId && ratchet.nr > frontier.nr);
-    const at = stampIncoming(
-      payload.sentAt,
-      receivedAt,
-      extendsFrontier ? (stored.lastTs ?? null) : null,
-    );
-    await x.store.putJson(key, {
-      ...stored,
-      ratchet: serializeRatchet(ratchet),
-      ...(extendsFrontier ? { lastTs: at.ts } : {}),
-    });
-    const contact = findContactByUid(x, uid);
-    const label = contact?.alias ?? formatUid(uid);
-    // Adopt a mutual-timer change carried by the peer and announce it.
-    await applyIncomingTimer(x, uid, label, payload.timerSeconds);
-    // Honor a cooperative deletion the peer requested for messages they sent
-    // us.
-    if (payload.deletes !== null) {
-      await applyIncomingDeletion(x, uid, label, payload.deletes, payload.deleteSilent);
-    }
-    if (payload.group !== null) {
-      // A group message is still an ordinary pairwise message; only its
-      // handling differs, and only after the pairwise ratchet has already
-      // authenticated who sent it.
-      await applyIncomingGroup(x, uid, label, payload.group, payload.text, at);
-      await purgeExpired(x);
-      return "ack";
-    }
-    if (payload.text !== null) {
-      await recordMessage(x, uid, "in", payload.text, at, payload.mid);
-      deliverIncoming(x, uid, label, payload.text, at.ts);
-    }
+    return { kind: "none" };
+  });
+  if (opened.kind === "skip") {
+    return "skip";
+  }
+  if (opened.kind === "unparsable") {
+    x.renderer.discarded("E506");
+    return "ack";
+  }
+  if (opened.kind === "none") {
+    x.renderer.discarded("E505");
+    return "ack";
+  }
+  const { uid, payload, at } = opened;
+  if (x.epoch !== epoch) {
+    return "ack"; // the advance is kept; nothing more lands on a torn-down screen
+  }
+  const contact = findContactByUid(x, uid);
+  const label = contact?.alias ?? formatUid(uid);
+  // Adopt a mutual-timer change carried by the peer and announce it.
+  await applyIncomingTimer(x, uid, label, payload.timerSeconds);
+  // Honor a cooperative deletion the peer requested for messages they sent
+  // us.
+  if (payload.deletes !== null) {
+    await applyIncomingDeletion(x, uid, label, payload.deletes, payload.deleteSilent);
+  }
+  if (payload.group !== null) {
+    // A group message is still an ordinary pairwise message; only its
+    // handling differs, and only after the pairwise ratchet has already
+    // authenticated who sent it.
+    await applyIncomingGroup(x, uid, label, payload.group, payload.text, at);
     await purgeExpired(x);
     return "ack";
   }
-  x.renderer.discarded("E505");
+  if (payload.text !== null) {
+    await recordMessage(x, uid, "in", payload.text, at, payload.mid);
+    deliverIncoming(x, uid, label, payload.text, at.ts);
+  }
+  await purgeExpired(x);
   return "ack";
 }
 
@@ -862,6 +946,31 @@ export async function applyIncomingGroup(
   }
 
   const existing = await loadGroup(x, envelope.gid);
+  if (existing !== null && !existing.active) {
+    // This device left or was removed. Ordinary traffic for it is not
+    // accepted any more; only a fresh invite (someone adding us back) is,
+    // and it brings the group back to life under the roster it announces.
+    if (envelope.action !== "invite") {
+      x.renderer.discarded("E513");
+      return;
+    }
+    const revived: Group = { ...existing, members: envelope.members, active: true };
+    await saveGroup(x, revived);
+    if (x.activeGroup?.gid === revived.gid) {
+      x.activeGroup = revived;
+      refreshChatContext(x);
+    }
+    x.renderer.event(
+      "success",
+      `${senderLabel} added you back to '${existing.name}', which now has ${revived.members.length} members. /group info ${existing.name} shows who is in it.`,
+    );
+    await noteUnknownMembers(x, revived);
+    if (text !== null) {
+      await recordGroupMessage(x, revived.gid, "in", senderLabel, text, at);
+      deliverIncomingGroup(x, revived, senderLabel, text, at.ts);
+    }
+    return;
+  }
   if (existing !== null && !existing.members.includes(senderUid)) {
     // The check above only verified the sender's OWN self-reported roster,
     // which is worthless as a gate: someone this device already removed is
@@ -885,8 +994,11 @@ export async function applyIncomingGroup(
     }
     // The name comes from the sender, and every /group subcommand addresses a
     // group by name, so a collision with a group already here would decide
-    // where a later message goes. Disambiguate and say so.
-    const name = await uniqueGroupName(x, envelope.name);
+    // where a later message goes. Disambiguate and say so. A name with spaces
+    // (allowed on the wire) is made addressable first: the command line takes
+    // a group name as one token, so "book club" could never be opened.
+    const addressable = envelope.name.replace(/ /g, "_");
+    const name = await uniqueGroupName(x, addressable);
     const group: Group = {
       gid: envelope.gid,
       name,
@@ -901,10 +1013,15 @@ export async function applyIncomingGroup(
       "success",
       `${senderLabel} added you to the group '${group.name}' with ${group.members.length} members. /group info ${group.name} shows who is in it.`,
     );
-    if (name !== envelope.name) {
+    if (name !== addressable) {
       x.renderer.event(
         "warning",
         `They called it '${envelope.name}', which is the name of a group you already have, so this one is '${name}' here. Check with them that you are in the group you think you are.`,
+      );
+    } else if (name !== envelope.name) {
+      x.renderer.event(
+        "info",
+        `They called it '${envelope.name}'. Group names are typed as one word here, so it is '${name}' on this device.`,
       );
     }
     await noteUnknownMembers(x, group);
@@ -927,6 +1044,15 @@ export async function applyIncomingGroup(
   // message; the most they can do is disagree, and disagreement is what the
   // warning below reports.
   const applied = applyAnnouncedChange(existing.members, envelope, senderUid);
+  if (applied.length > MAX_GROUP_MEMBERS) {
+    // Stored, a roster past the cap would fail validation on the next read and
+    // the whole group would silently vanish from this device.
+    x.renderer.event(
+      "warning",
+      `${senderLabel} tried to add a member to '${existing.name}', which already has the maximum of ${MAX_GROUP_MEMBERS}. The change was not applied.`,
+    );
+    return;
+  }
   warnOnRosterDivergence(x, { ...existing, members: applied }, envelope, senderLabel);
 
   switch (envelope.action) {
@@ -944,6 +1070,10 @@ export async function applyIncomingGroup(
         active: leftBehind ? false : existing.active,
       };
       await saveGroup(x, updated);
+      if (!leftBehind && x.activeGroup?.gid === existing.gid) {
+        x.activeGroup = updated; // keep the focused roster (and its status line) current
+        refreshChatContext(x);
+      }
       if (leftBehind && x.activeGroup?.gid === existing.gid) {
         // This device is the one just removed, and the group it lost access
         // to is the one on screen. Leaving it focused would let the next
@@ -952,7 +1082,7 @@ export async function applyIncomingGroup(
         x.activeGroup = null;
         x.shell.setPrompt("> ");
         x.chrome.setChatContext(null);
-        x.enqueueRender(() => renderHome(x));
+        x.enqueueRender((stale) => renderHome(x, stale));
       }
       x.renderer.event(
         "security",
@@ -968,8 +1098,14 @@ export async function applyIncomingGroup(
       return;
     }
     case "leave": {
-      await saveGroup(x, { ...existing, members: applied });
+      const updated: Group = { ...existing, members: applied };
+      await saveGroup(x, updated);
+      if (x.activeGroup?.gid === existing.gid) {
+        x.activeGroup = updated;
+        refreshChatContext(x);
+      }
       x.renderer.event("info", `${senderLabel} left '${existing.name}'.`);
+      await refreshEmblemState(x);
       return;
     }
     case "invite":
@@ -1000,7 +1136,7 @@ async function noteUnknownMembers(x: ExecutorInternals, group: Group): Promise<v
     "warning",
     `${unknown.length} member(s) of '${group.name}' are not in your contacts, so their keys are unverified and you cannot send to them: ${unknown.map(formatUid).join(", ")}. /add each UID to include them.`,
   );
-  await Promise.resolve();
+  await refreshEmblemState(x); // an unreachable member is something awaiting the user
 }
 
 export async function drainInbox(x: ExecutorInternals): Promise<void> {
@@ -1009,19 +1145,26 @@ export async function drainInbox(x: ExecutorInternals): Promise<void> {
   }
   const inbox = await api.fetchMessages(x.token);
   const acks: number[] = [];
-  for (const message of inbox.messages) {
-    let envelope: Uint8Array;
-    try {
-      envelope = fromBase64(message.envelope);
-    } catch {
-      acks.push(message.id); // not even base64: drop
-      continue;
+  try {
+    for (const message of inbox.messages) {
+      let envelope: Uint8Array;
+      try {
+        envelope = fromBase64(message.envelope);
+      } catch {
+        acks.push(message.id); // not even base64: drop
+        continue;
+      }
+      if ((await processEnvelope(x, envelope)) === "ack") {
+        acks.push(message.id);
+      }
     }
-    if ((await processEnvelope(x, envelope)) === "ack") {
-      acks.push(message.id);
+  } finally {
+    // Everything handled so far is acknowledged even if a later envelope threw:
+    // those messages are already spent here (ratchets advanced, one-time
+    // prekeys deleted), so fetching them again could only fail. ackMessages
+    // splits a large backlog to fit the server's per-request cap.
+    if (acks.length > 0 && x.token !== null) {
+      await api.ackMessages(x.token, acks);
     }
-  }
-  if (acks.length > 0 && x.token !== null) {
-    await api.ackMessages(x.token, acks);
   }
 }

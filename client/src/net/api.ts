@@ -2,7 +2,13 @@
 // and a generic message, never server internals. The session token lives in
 // JS memory only and is attached as a bearer header.
 
+import { ACK_MAX_IDS } from "../crypto/constants";
 import { toBase64 } from "../util/base64";
+
+/** A request that has not answered by now is abandoned. Without a bound, one
+ * stalled connection holds the command lane busy forever, and a busy lane is
+ * exactly what suspends the idle auto-lock. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 export class ApiError extends Error {
   constructor(public readonly status: number) {
@@ -35,6 +41,7 @@ async function requestJson<T>(
     method,
     headers,
     body: body === undefined ? null : JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new ApiError(res.status);
@@ -198,6 +205,16 @@ export function fetchMessages(token: string): Promise<{ messages: InboxMessage[]
   return requestJson<{ messages: InboxMessage[] }>("GET", "/v1/messages", undefined, token);
 }
 
-export function ackMessages(token: string, ids: readonly number[]): Promise<void> {
-  return requestJson<void>("POST", "/v1/messages/ack", { ids }, token);
+/** Acknowledge (delete) queued messages. The server takes at most
+ * ACK_MAX_IDS ids per request, so a larger backlog goes in slices; one request
+ * for all of it would be refused whole and leave every id queued. */
+export async function ackMessages(token: string, ids: readonly number[]): Promise<void> {
+  for (let i = 0; i < ids.length; i += ACK_MAX_IDS) {
+    await requestJson<void>(
+      "POST",
+      "/v1/messages/ack",
+      { ids: ids.slice(i, i + ACK_MAX_IDS) },
+      token,
+    );
+  }
 }

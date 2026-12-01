@@ -228,7 +228,11 @@ export function resolveCommandWord(word: string): CommandWord | null {
   if (isCommandWord(word)) {
     return word;
   }
-  return COMMAND_ALIASES[word] ?? null;
+  // Own keys only: a plain-object lookup of "constructor" or "__proto__" would
+  // otherwise resolve to Object.prototype members and reach the dispatcher.
+  return Object.prototype.hasOwnProperty.call(COMMAND_ALIASES, word)
+    ? (COMMAND_ALIASES[word] ?? null)
+    : null;
 }
 
 const ALIAS_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -478,7 +482,10 @@ function parseCommand(word: CommandWord, args: readonly string[], rawLine: strin
       // Anything after the target is an optional inline message, taken verbatim
       // (skip 2 tokens: the command word and the target) so `/chat bob hey there`
       // switches to bob and sends "hey there" in one line.
-      const message = rawRemainder(rawLine, 2);
+      // Measured on the line without its "/", the same text the tokens came
+      // from: on "/ chat bob" the bare "/" would otherwise count as a token
+      // and the target itself would be sent as the message.
+      const message = rawRemainder(rawLine.slice(1), 2);
       return command({ name: "chat", target, message });
     }
     case "verify":

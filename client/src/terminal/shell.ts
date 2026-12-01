@@ -61,7 +61,9 @@ export class Shell implements LineSink, ShellIO {
   private draft = "";
   private prompt = "> ";
   private pending: PendingInput | null = null;
-  private secretMask: SecretMask = "asterisk";
+  // Hidden until the stored preference says otherwise: a prompt shown before
+  // the prefs load (or when they fail to) must not leak the length.
+  private secretMask: SecretMask = "hidden";
   private completer: Completer | null = null;
   private inputChangeHandler: ((buffer: string) => void) | null = null;
   private clearHandler: (() => void) | null = null;
@@ -144,6 +146,13 @@ export class Shell implements LineSink, ShellIO {
   }
 
   setPrompt(prompt: string): void {
+    if (this.pending !== null) {
+      // A prompt is open: it keeps the screen, and the new command prompt is
+      // what comes back when it closes. Overwriting it would hide a passphrase
+      // prompt that is still capturing keystrokes.
+      this.pending.savedPrompt = prompt;
+      return;
+    }
     this.prompt = prompt;
     this.redraw();
   }
@@ -169,8 +178,16 @@ export class Shell implements LineSink, ShellIO {
         i += this.handleEscape(data.slice(i));
         continue;
       }
+      const prompted = this.pending !== null;
       this.handleChar(ch);
       i += 1;
+      if (prompted && this.pending === null) {
+        // A prompt just closed. The rest of this chunk is the tail of a
+        // multi-line paste meant for that prompt (or the next, which has not
+        // opened yet); typed into the command line it would be echoed and kept
+        // in history in the clear. Drop it.
+        return;
+      }
     }
   }
 
@@ -230,7 +247,18 @@ export class Shell implements LineSink, ShellIO {
       }
       return 4;
     }
-    return 1; // unknown escape: swallow ESC, ignore
+    // Any other CSI sequence (modified arrows, PageUp/PageDown, Insert, F5-F12,
+    // Shift+Tab) or SS3 one (F1-F4) is consumed whole. Swallowing only the ESC
+    // would type the tail into the line, invisibly so at a hidden prompt.
+    // eslint-disable-next-line no-control-regex
+    const csi = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(data);
+    if (csi !== null) {
+      return csi[0].length;
+    }
+    if (data.startsWith("\x1bO") && data.length >= 3) {
+      return 3;
+    }
+    return 1; // a lone or unknown ESC: swallow it
   }
 
   private handleChar(ch: string): void {
@@ -291,7 +319,9 @@ export class Shell implements LineSink, ShellIO {
       }
       default: {
         const cp = ch.codePointAt(0) ?? 0;
-        if (cp < 0x20 || cp === 0x7f) {
+        // C0, DEL and the C1 block: xterm executes 8-bit controls (U+009B is
+        // CSI), so one pasted into the line would run as an escape sequence.
+        if (cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) {
           return; // ignore other control characters
         }
         if (this.buffer.length >= MAX_LINE_LENGTH) {

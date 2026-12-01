@@ -131,3 +131,19 @@ describe("levenshtein", () => {
     expect(levenshtein("login", "logon")).toBe(1);
   });
 });
+
+describe("argument completion gaps (audit)", () => {
+  it("offers the /group verbs", () => {
+    expect(commandSuggestions("/group ")).toContain("/group open");
+    expect(commandSuggestions("/group ")).toContain("/group sync");
+  });
+
+  it("offers on/off only after a theme layer or a11y feature the parser accepts", () => {
+    expect(commandSuggestions("/settings theme dock ")).toEqual([
+      "/settings theme dock on",
+      "/settings theme dock off",
+    ]);
+    expect(commandSuggestions("/settings theme bogus ")).toEqual([]);
+    expect(commandSuggestions("/settings a11y bogus ")).toEqual([]);
+  });
+});

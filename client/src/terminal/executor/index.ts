@@ -95,6 +95,11 @@ export class Executor implements ExecutorInternals {
   private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
   private rxTail: Promise<void> = Promise.resolve();
   private tail: Promise<void> = Promise.resolve();
+  /** Chain behind withSessionLock: one ratchet read-modify-write at a time. */
+  private sessionLock: Promise<unknown> = Promise.resolve();
+  /** Bumped on every submitted line; a queued redraw older than the latest
+   * input is stale (see enqueueRender). */
+  private inputGen = 0;
   /** A lane separate from the command `tail` for cosmetic view rebuilds.
    * Kept apart so enqueuing a redraw never trips the `busy` guard: a redraw
    * scheduled by /chat must not make an immediately-following message report
@@ -143,6 +148,9 @@ export class Executor implements ExecutorInternals {
 
   handle(result: ParseResult): void {
     this.touchAutoLock();
+    if (result.kind !== "empty") {
+      this.inputGen += 1; // main.ts has just echoed this line
+    }
     switch (result.kind) {
       case "empty":
         return;
@@ -360,7 +368,7 @@ export class Executor implements ExecutorInternals {
         this.activeGroup = null;
         this.shell.setPrompt("> ");
         refreshChatContext(this); // clears the context line
-        this.enqueueRender(() => renderHome(this));
+        this.enqueueRender((stale) => renderHome(this, stale));
         return;
       }
       case "return":
@@ -403,6 +411,18 @@ export class Executor implements ExecutorInternals {
    * the inline form, echo and send the trailing message exactly as if it had
    * been typed after switching. */
   private openChat(target: string, message: string | undefined): void {
+    if (!this.store.isUnlocked()) {
+      // The contact list is part of the encrypted store; a locked terminal
+      // must not say who is in it.
+      this.renderer.error("E403");
+      return;
+    }
+    if (message !== undefined && this.busy) {
+      // Refused before the focus moves: run() would refuse the send anyway,
+      // and switching first would leave the line sent nowhere.
+      this.renderer.event("warning", "Another operation is in progress. Please wait for it to finish.");
+      return;
+    }
     const contact = resolveContact(this, target);
     if (contact === null) {
       this.renderer.error("E501", target);
@@ -428,7 +448,7 @@ export class Executor implements ExecutorInternals {
     if (message === undefined) {
       // Switch the transcript to the focused conversation view on the render
       // lane so a message typed right after /chat is not blocked by the redraw.
-      this.enqueueRender(() => renderActiveConversation(this));
+      this.enqueueRender((stale) => renderActiveConversation(this, stale));
       return;
     }
     // Inline form: sequence render, echo, send in one task so the delivery
@@ -444,10 +464,21 @@ export class Executor implements ExecutorInternals {
 
   // ----- async command plumbing -------------------------------------------
 
-  enqueueRender(fn: () => Promise<void>): void {
+  enqueueRender(fn: (stale: () => boolean) => Promise<void>): void {
+    const gen = this.inputGen;
+    const epoch = this.epoch;
+    const stale = (): boolean => this.inputGen !== gen || this.epoch !== epoch;
     // Failures are swallowed: a redraw is cosmetic and must never surface as
     // an operation error.
-    this.renderTail = this.renderTail.then(fn).catch(() => {});
+    this.renderTail = this.renderTail
+      .then(() => (stale() ? undefined : fn(stale)))
+      .catch(() => {});
+  }
+
+  withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.sessionLock.then(fn, fn);
+    this.sessionLock = run.catch(() => undefined);
+    return run;
   }
 
   private run(task: () => Promise<void>): void {
@@ -514,6 +545,9 @@ export class Executor implements ExecutorInternals {
   }
 
   touchAutoLock(): void {
+    if (this.busy) {
+      return; // run() suspended the countdown for the flow in flight; its end re-arms it
+    }
     if (this.autoLockTimer !== null) {
       clearTimeout(this.autoLockTimer);
       this.autoLockTimer = null;
@@ -534,6 +568,15 @@ export class Executor implements ExecutorInternals {
       this.identity.sec.fill(0);
       this.identity = null;
     }
+    // Nothing the locked store protects may stay usable from memory: the
+    // session token (which would still run /sessions and /logout all), and
+    // the contact list (which /chat would otherwise disclose). /login reloads
+    // both; the trust and notify modes reload with them, and are reset here
+    // so a store destroyed after this lock cannot leave its values behind.
+    this.token = null;
+    this.contacts.clear();
+    this.autoTrust = true;
+    this.notify = false;
     // The conversation context is stale once locked (contacts reload on the
     // next /login, which refreshes it); clear the display, keep this.active
     // so an unlocked session resumes where it was.
@@ -561,12 +604,22 @@ export class Executor implements ExecutorInternals {
     }
     this.ws?.close(); // never leak a previous socket across re-logins
     this.ws = new WsClient();
+    // A frame from a socket opened before the latest lock or logout belongs to
+    // a session that no longer exists here; it must not restore a token or
+    // feed the receive lane.
+    const epoch = this.epoch;
     this.ws.connect(this.token ?? "", {
       onToken: (token) => {
+        if (this.epoch !== epoch) {
+          return;
+        }
         // Rotation on WS connect: adopt the fresh token everywhere.
         this.token = token;
       },
       onEnvelope: (id, envelope) => {
+        if (this.epoch !== epoch) {
+          return;
+        }
         this.rxTail = this.rxTail
           .then(async () => {
             if ((await processEnvelope(this, envelope)) === "ack") {

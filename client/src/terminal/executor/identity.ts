@@ -319,15 +319,18 @@ async function rotateSpkInternal(x: ExecutorInternals): Promise<void> {
   }
   const spk = generateSpk(x.identity.sec);
   const createdAt = x.now();
-  const record: StoredSpk = {
-    pub: toBase64(spk.pub),
-    sec: toBase64(spk.sec),
-    sig: toBase64(spk.sig),
-    createdAt,
-  };
-  await x.store.putJson(`spk/${createdAt}`, record);
-  await api.uploadSpk(x.token, spk.pub, spk.sig);
-  spk.sec.fill(0);
+  try {
+    const record: StoredSpk = {
+      pub: toBase64(spk.pub),
+      sec: toBase64(spk.sec),
+      sig: toBase64(spk.sig),
+      createdAt,
+    };
+    await x.store.putJson(`spk/${createdAt}`, record);
+    await api.uploadSpk(x.token, spk.pub, spk.sig);
+  } finally {
+    spk.sec.fill(0);
+  }
   // Keep old SPK secrets for SPK_ROTATION+RETENTION days so late handshakes
   // still resolve, then delete them.
   const cutoff = x.now() - (SPK_ROTATION_DAYS + SPK_RETENTION_DAYS) * DAY_MS;
@@ -447,7 +450,14 @@ async function postLoginMaintenance(x: ExecutorInternals): Promise<void> {
     .filter((n) => Number.isFinite(n))
     .sort((a, b) => b - a)[0];
   const spkAgeMs = newest === undefined ? Number.POSITIVE_INFINITY : x.now() - newest;
-  if (status.spk_uploaded_at === null || spkAgeMs > SPK_ROTATION_DAYS * DAY_MS) {
+  // The server's own upload time counts too: a rotation whose upload failed
+  // still left a fresh local record, which alone would hide a stale server
+  // SPK for a whole rotation period.
+  const serverAgeMs =
+    status.spk_uploaded_at === null
+      ? Number.POSITIVE_INFINITY
+      : x.now() - status.spk_uploaded_at * 1000;
+  if (Math.max(spkAgeMs, serverAgeMs) > SPK_ROTATION_DAYS * DAY_MS) {
     await rotateSpkInternal(x);
     x.renderer.event("info", "Signed prekey rotated, on the weekly schedule.");
   }
@@ -481,14 +491,16 @@ async function maybeRotationPrompt(x: ExecutorInternals): Promise<void> {
 }
 
 export async function doLogout(x: ExecutorInternals): Promise<void> {
-  if (x.token !== null) {
-    try {
+  try {
+    if (x.token !== null) {
       await api.logout(x.token);
-    } finally {
-      x.token = null;
     }
+  } finally {
+    // Locked whatever the server said: offline or already expired, the user
+    // asked for this device to be closed, and it must not stay open.
+    x.token = null;
+    x.lockLocal();
   }
-  x.lockLocal();
   x.renderer.event("success", "Logged out. The session was revoked on the server and the store is locked.");
 }
 
@@ -554,11 +566,21 @@ export async function doRotatePassphrase(x: ExecutorInternals): Promise<void> {
   if (current === null) {
     return;
   }
+  // The current passphrase is checked before anything else is: the duress
+  // check below answers differently for the duress passphrase, and without
+  // this gate anyone at a locked terminal could use it to test guesses for
+  // the duress passphrase without setting it off.
+  if (!(await x.store.isPrimaryPassphrase(current))) {
+    x.renderer.error("E208");
+    return;
+  }
   const next = await promptNewPassphrase(x);
   if (next === null) {
     return;
   }
-  if ((await x.store.tryDuress(next)) !== null) {
+  const duress = await x.store.tryDuress(next);
+  if (duress !== null) {
+    duress.fill(0); // the sealed payload holds the identity secret key
     // Rotating the unlock passphrase onto the duress one would turn every
     // future login into a silent wipe. The duress envelope is untouched by a
     // rotation, so this stays true afterwards.

@@ -5,7 +5,14 @@
 // (`COMMAND_USAGE`) the parser gates on, so suggestions can never name a command
 // the parser would reject.
 
-import { A11Y_FEATURES, COMMAND_USAGE, SPACING_KINDS, WEEKDAYS, isCommandWord } from "./parser";
+import {
+  A11Y_FEATURES,
+  COMMAND_USAGE,
+  SPACING_KINDS,
+  THEME_ELEMENTS,
+  WEEKDAYS,
+  isCommandWord,
+} from "./parser";
 import type { CommandWord } from "./parser";
 import { EMBLEM_NAMES, EVENT_COLOR_SLOTS, FONT_NAMES, SCHEME_NAMES } from "./theme";
 
@@ -90,8 +97,12 @@ function nextArgOptions(word: CommandWord, priorArgs: readonly string[]): string
         case "trust":
           return n === 1 ? ["auto", "manual"] : [];
         case "theme":
-          if (n === 1) return ["emblem", "scanlines", "vignette", "dock", "all"];
-          if (n === 2) return ["on", "off"];
+          if (n === 1) return [...THEME_ELEMENTS, "all"];
+          // on/off only after a layer the parser accepts, or the list would
+          // complete a line that can only be rejected.
+          if (n === 2 && [...THEME_ELEMENTS, "all"].includes(priorArgs[1] ?? "")) {
+            return ["on", "off"];
+          }
           return [];
         case "scheme":
           // Presets and the sub-verbs only: the user's own scheme names live in
@@ -109,7 +120,9 @@ function nextArgOptions(word: CommandWord, priorArgs: readonly string[]): string
           return n === 1 ? [...SPACING_KINDS] : [];
         case "a11y":
           if (n === 1) return [...A11Y_FEATURES];
-          if (n === 2) return ["on", "off"];
+          if (n === 2 && (A11Y_FEATURES as readonly string[]).includes(priorArgs[1] ?? "")) {
+            return ["on", "off"];
+          }
           return [];
         case "color":
           if (n === 1) {
@@ -134,6 +147,11 @@ function nextArgOptions(word: CommandWord, priorArgs: readonly string[]): string
       return n === 0 ? ["all"] : [];
     case "duress":
       return n === 0 ? ["set", "off", "status"] : [];
+    case "group":
+      // The group name that follows is free-form, so only the verb is offered.
+      return n === 0
+        ? ["new", "list", "info", "open", "add", "remove", "leave", "sync", "purge"]
+        : [];
     case "favourite":
       // The contact (first arg) is a free-form alias/uid; `off` unstars.
       return n === 1 ? ["off"] : [];
@@ -224,7 +242,7 @@ export function suggestCommand(word: string): string | null {
   if (w.length === 0) {
     return null;
   }
-  const synonym = SYNONYMS[w];
+  const synonym = Object.prototype.hasOwnProperty.call(SYNONYMS, w) ? SYNONYMS[w] : undefined;
   if (synonym !== undefined) {
     return `/${synonym}`;
   }

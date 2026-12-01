@@ -283,6 +283,7 @@ describe("Shell", () => {
   describe("readSecret", () => {
     it("masks input, bypasses history and the line handler", async () => {
       const { input, lines, shell } = setup();
+      shell.setSecretMask("asterisk");
       const promise = shell.readSecret("passphrase: ");
       input.feed("hunter22");
       expect(input.written).toContain("********");
@@ -356,5 +357,51 @@ describe("Shell", () => {
       input.feed("\x1b[A\r"); // history must not contain the answer
       expect(lines).toEqual([""]);
     });
+  });
+});
+
+describe("Shell input hardening (audit H26, H27, H29, H32)", () => {
+  it("drops the rest of a multi-line paste once a prompt closes", async () => {
+    const { input, output, lines, shell } = setup();
+    const promise = shell.readSecret("passphrase: ");
+    input.feed("first secret\rsecond secret\r");
+    await expect(promise).resolves.toBe("first secret");
+    expect(lines).toEqual([]);
+    expect(input.written).not.toContain("second secret");
+    expect(output.written).not.toContain("second secret");
+  });
+
+  it("consumes unknown CSI and SS3 sequences whole", async () => {
+    const { input, shell } = setup();
+    const promise = shell.readSecret("passphrase: ");
+    input.feed("ab\x1b[1;5Dcd\x1b[5~\x1bOPef\x1b[Z\r");
+    await expect(promise).resolves.toBe("abcdef");
+  });
+
+  it("refuses C1 control characters", () => {
+    const { input, lines } = setup();
+    input.feed("a\u009b2Jb\u009d\r");
+    expect(lines).toEqual(["a2Jb"]);
+  });
+
+  it("keeps an open prompt on screen when the command prompt changes", async () => {
+    const { input, shell } = setup();
+    shell.setPrompt("[team] > ");
+    const promise = shell.readSecret("passphrase: ");
+    shell.setPrompt("> ");
+    expect(input.written.endsWith("passphrase: ")).toBe(true);
+    input.feed("x\r");
+    await expect(promise).resolves.toBe("x");
+    expect(input.written.endsWith("> ")).toBe(true);
+    expect(input.written.endsWith("[team] > ")).toBe(false);
+  });
+
+  it("hides passphrase length by default", async () => {
+    const { input, shell } = setup();
+    const promise = shell.readSecret("passphrase: ");
+    input.feed("hunter22");
+    expect(input.written).not.toContain("*");
+    input.feed("\r");
+    await promise;
   });
 });

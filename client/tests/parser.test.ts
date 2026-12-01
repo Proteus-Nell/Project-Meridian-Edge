@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { formatUid, normalizeUid, parseLine } from "../src/terminal/parser";
+import { suggestCommand } from "../src/terminal/suggest";
 
 const UID = "7Q3KM2VD9XWP4RTBA6HJEZ0123";
 const UID_DASHED = "7Q3K-M2VD-9XWP-4RTB-A6HJ-EZ01-23";
@@ -607,5 +608,27 @@ describe("/chat inline message (/chat <target> [message])", () => {
 
   it("still requires a target", () => {
     expect(parseLine("/chat").kind).toBe("invalid");
+  });
+});
+
+describe("parser hardening (audit H25, H28)", () => {
+  it("does not resolve Object.prototype members as commands", () => {
+    for (const word of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      const result = parseLine(`/${word}`);
+      expect(result.kind).toBe("invalid");
+      expect(parseLine(`/help ${word}`).kind).toBe("invalid");
+    }
+    expect(suggestCommand("constructor") ?? "").not.toMatch(/function/);
+  });
+
+  it("does not send the target as the message on '/ chat bob'", () => {
+    expect(parseLine("/ chat bob")).toEqual({
+      kind: "command",
+      command: { name: "chat", target: "bob", message: undefined },
+    });
+    expect(parseLine("/ chat bob hi there")).toEqual({
+      kind: "command",
+      command: { name: "chat", target: "bob", message: "hi there" },
+    });
   });
 });

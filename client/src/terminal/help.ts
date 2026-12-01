@@ -34,6 +34,10 @@ const MAX_LAYOUT_COLUMNS = 96;
  * and the stacked layout takes over. */
 const NARROW_COLUMNS = 56;
 
+/** Fewest description columns a wide-layout section may have; below this the
+ * section is stacked like the narrow layout. */
+const MIN_WIDE_DESC_COLUMNS = 20;
+
 /** Smallest width the layout will reason about, so arithmetic stays sane on a
  * terminal reporting something absurd. */
 const MIN_LAYOUT_COLUMNS = 32;
@@ -255,7 +259,9 @@ function wideEntry(entry: HelpEntry, cmdWidth: number, width: number): string[] 
 /** One command's rows in the narrow layout: the command alone, its description
  * indented beneath. */
 function narrowEntry(entry: HelpEntry, width: number): string[] {
-  const rows = [`  ${entry.cmd}`];
+  // A command form wider than the indented line wraps at its own spaces rather
+  // than running past the edge.
+  const rows = entry.cmd.length + 2 > width ? wrapText(entry.cmd, width) : [`  ${entry.cmd}`];
   for (const line of wrapText(entry.blurb, Math.max(16, width - 6))) {
     rows.push(`      ${line}`);
   }
@@ -279,8 +285,12 @@ export function renderHelp(columns: number = DEFAULT_HELP_COLUMNS): string[] {
     // Per-section column width, so a short section is not stretched out by the
     // longest command in some other section.
     const cmdWidth = Math.max(...section.entries.map((entry) => entry.cmd.length));
+    // A section whose longest command leaves too little room for its
+    // descriptions stacks instead, or the 16-column floor in wideEntry would
+    // push its lines past the edge just above the narrow cutoff.
+    const stacked = narrow || width - (2 + cmdWidth + 3) < MIN_WIDE_DESC_COLUMNS;
     for (const entry of section.entries) {
-      lines.push(...(narrow ? narrowEntry(entry, width) : wideEntry(entry, cmdWidth, width)));
+      lines.push(...(stacked ? narrowEntry(entry, width) : wideEntry(entry, cmdWidth, width)));
     }
   }
   lines.push("");

@@ -105,9 +105,14 @@ export function initiateKx(
   let ss2: Uint8Array | null = null;
   let ct2: Uint8Array | null = null;
   if (bundle.opk !== null) {
-    const enc2 = ml_kem768.encapsulate(bundle.opk.pub);
-    ss2 = enc2.sharedSecret;
-    ct2 = enc2.cipherText;
+    try {
+      const enc2 = ml_kem768.encapsulate(bundle.opk.pub);
+      ss2 = enc2.sharedSecret;
+      ct2 = enc2.cipherText;
+    } catch (err) {
+      ss1.fill(0);
+      throw err;
+    }
   }
 
   const transcript = computeTranscript(

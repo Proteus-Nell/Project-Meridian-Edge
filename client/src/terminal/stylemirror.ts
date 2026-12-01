@@ -59,12 +59,8 @@ export function syncBlockedStyles(
     if (source.sheet !== null) {
       continue; // applied normally: nothing for us to do
     }
-    let mirror = mirrors.get(source);
-    const isNew = mirror === undefined;
-    if (mirror === undefined) {
-      mirror = create();
-      mirrors.set(source, mirror);
-    }
+    const cached = mirrors.get(source);
+    const mirror = cached ?? create();
     try {
       mirror.replaceSync(source.textContent ?? "");
     } catch {
@@ -72,7 +68,10 @@ export function syncBlockedStyles(
       // is not worth taking the terminal down over: skip it and keep the rest.
       continue;
     }
-    if (isNew) {
+    // Cached and adopted only once it has taken a sheet: a mirror cached before
+    // a failed first copy would never be adopted when a later copy succeeds.
+    if (cached === undefined) {
+      mirrors.set(source, mirror);
       host.adoptedStyleSheets = [...host.adoptedStyleSheets, mirror];
     }
   }

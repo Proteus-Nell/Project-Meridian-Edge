@@ -5,6 +5,7 @@
 
 import { initRatchet } from "../../crypto/ratchet";
 import type { RatchetState } from "../../crypto/ratchet";
+import { verifyBundle } from "../../crypto/kx";
 import type { Bundle, KxSession } from "../../crypto/kx";
 import type * as api from "../../net/api";
 import { fromBase64, toBase64 } from "../../util/base64";
@@ -242,9 +243,13 @@ export interface StoredRatchet {
   readonly nhkr: string | null;
   readonly sendKemSk: string | null;
   readonly sendKemPk: string | null;
+  /** Absent on sessions stored before retired offers were kept. */
+  readonly staleKemSks?: readonly string[];
   readonly peerKemPk: string | null;
   readonly sinceOffer: number;
   readonly recvChainId: number;
+  /** Absent on sessions stored before the straggler rule; reads as -1. */
+  readonly respondedChainId?: number;
   readonly skipped: readonly (readonly [string, string])[];
 }
 
@@ -262,7 +267,9 @@ export interface StoredSession {
 }
 
 export interface PendingRequest {
-  readonly text: string;
+  /** Null when the held first message carried no text of its own (a group
+   * invite from someone not yet a contact). */
+  readonly text: string | null;
   readonly session: StoredSession;
   readonly senderIk: string;
   readonly receivedAt: number;
@@ -290,9 +297,11 @@ export function serializeRatchet(state: RatchetState): StoredRatchet {
     nhkr: state.nhkr === null ? null : toBase64(state.nhkr),
     sendKemSk: state.sendKemSk === null ? null : toBase64(state.sendKemSk),
     sendKemPk: state.sendKemPk === null ? null : toBase64(state.sendKemPk),
+    staleKemSks: state.staleKemSks.map(toBase64),
     peerKemPk: state.peerKemPk === null ? null : toBase64(state.peerKemPk),
     sinceOffer: state.sinceOffer,
     recvChainId: state.recvChainId,
+    respondedChainId: state.respondedChainId,
     skipped: [...state.skipped].map(([k, v]) => [k, toBase64(v)] as const),
   };
 }
@@ -312,9 +321,11 @@ export function deserializeRatchet(stored: StoredRatchet): RatchetState {
     nhkr: stored.nhkr === null ? null : fromBase64(stored.nhkr),
     sendKemSk: stored.sendKemSk === null ? null : fromBase64(stored.sendKemSk),
     sendKemPk: stored.sendKemPk === null ? null : fromBase64(stored.sendKemPk),
+    staleKemSks: (stored.staleKemSks ?? []).map(fromBase64),
     peerKemPk: stored.peerKemPk === null ? null : fromBase64(stored.peerKemPk),
     sinceOffer: stored.sinceOffer,
     recvChainId: stored.recvChainId,
+    respondedChainId: stored.respondedChainId ?? -1,
     skipped: new Map(stored.skipped.map(([k, v]) => [k, fromBase64(v)])),
   };
 }
@@ -332,6 +343,18 @@ export function serializeSession(session: KxSession, establishedAt: number): Sto
     reducedFs: session.reducedFs,
     establishedAt,
   };
+}
+
+/** Decode and verify a fetched bundle in one step: null on any failure,
+ * including malformed base64 or wrong-length keys, which would otherwise throw
+ * straight past the caller's tampering alert. */
+export function verifiedBundle(wire: api.WireBundle): Bundle | null {
+  try {
+    const bundle = wireToBundle(wire);
+    return verifyBundle(bundle) ? bundle : null;
+  } catch {
+    return null;
+  }
 }
 
 export function wireToBundle(wire: api.WireBundle): Bundle {
