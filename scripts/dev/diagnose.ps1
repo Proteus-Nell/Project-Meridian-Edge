@@ -43,7 +43,9 @@ if (Test-PortListening $ServerPort) {
     try {
         $res = Invoke-WebRequest -Uri "http://127.0.0.1:$ServerPort/v1/does-not-exist" -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
         Report-Warn "API answered but a missing route returned $($res.StatusCode) (expected 404)"
-    } catch [System.Net.WebException] {
+    } catch {
+        # Windows PowerShell 5.1 throws WebException and PowerShell 7 throws
+        # HttpResponseException; both carry the response on the exception.
         $resp = $_.Exception.Response
         if ($resp -and [int]$resp.StatusCode -eq 404) {
             Report-Ok "API responds (404 on an unknown route, as expected)"

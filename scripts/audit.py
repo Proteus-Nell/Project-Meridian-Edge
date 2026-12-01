@@ -29,15 +29,17 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Classical asymmetric crypto is banned from application code paths: this
 # project's asymmetric primitives are ML-KEM-768 and ML-DSA-65 only.
+# Case-insensitive, and prefixes rather than whole words where an API spells
+# the name into something longer: Python's `rsa` module, `SECP256R1`, WebCrypto's
+# "RSASSA-PKCS1-v1_5" and "RSA-OAEP", and the 448-bit curves.
 CLASSICAL_CRYPTO: list[str] = [
-    r"\bRSA\b",
-    r"\bECDH\b",
-    r"\bECDSA\b",
-    r"\b[Xx]25519\b",
-    r"\b[Ee]d25519\b",
-    r"\bsecp256",
-    r"\bP-?256\b",
-    r"\bP-?384\b",
+    r"(?i)\bRSA",
+    r"(?i)\bECDH",
+    r"(?i)\bECDSA",
+    r"(?i)\bX(?:25519|448)\b",
+    r"(?i)\bEd(?:25519|448)\b",
+    r"(?i)\bsecp\d+",
+    r"(?i)\bP-?(?:256|384|521)\b",
     r"@noble/curves",
     r"\btweetnacl\b",
 ]
@@ -53,6 +55,10 @@ CLIENT_FORBIDDEN: list[str] = [
     r"\bMath\.random\b",
     r"\bdocument\.write\b",
     r"\blocalStorage\b",
+    r"\bsessionStorage\b",
+    r"\binsertAdjacentHTML\b",
+    # Function("...") builds code exactly like new Function(...) does.
+    r"(?<![\w.$])Function\s*\(",
 ]
 
 # Server: no dynamic code, no pickle, no weak randomness, no f-string SQL.
@@ -63,7 +69,10 @@ SERVER_FORBIDDEN: list[str] = [
     r"^\s*import random\b",
     r"^\s*from random import\b",
     r"\.execute(?:many)?\(\s*f[\"']",
-    r"f[\"'][^\"'\n]*\b(SELECT|INSERT|UPDATE|DELETE|DROP)\b",
+    # SQL keywords in either case, but only in statement position (followed by
+    # what a statement continues with), so prose like f"failed to delete" in a
+    # log line is not mistaken for a query.
+    r"(?i)f[\"'][^\"'\n]*\b(?:SELECT\s+\S|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE)",
 ]
 
 
@@ -86,10 +95,16 @@ CSP_SOURCES: tuple[str, ...] = (
 CSP_HOST_DIRECTIVE = "connect-src"
 
 
+def _strip_comments(text: str, suffix: str) -> str:
+    """Drop whole-line comments, so a commented-out CSP is never the one checked."""
+    marker = "//" if suffix == ".ts" else "#"
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(marker))
+
+
 def extract_csp(path: Path) -> str | None:
     """Pull the page-level CSP out of an edge config, or out of the Vite config's
     PRODUCTION_CSP array. Returns None when the file carries no CSP at all."""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = _strip_comments(path.read_text(encoding="utf-8", errors="replace"), path.suffix)
     if path.suffix == ".ts":
         block = re.search(r"const PRODUCTION_CSP\s*=\s*\[(.*?)\]\s*\.join", text, re.DOTALL)
         if block is None:
@@ -107,13 +122,30 @@ def extract_csp(path: Path) -> str | None:
 
 
 def parse_directives(csp: str) -> dict[str, str]:
-    """`default-src 'self'; style-src 'self'` -> {default-src: 'self', ...}."""
+    """`default-src 'self'; style-src 'self'` -> {default-src: 'self', ...}.
+
+    A directive named twice is kept as the marker "<duplicate>": browsers obey
+    only the first copy, so a second one is a policy that does not say what it
+    reads as, and it must not quietly compare equal to anything.
+    """
     directives: dict[str, str] = {}
     for part in csp.split(";"):
         words = part.split()
         if words:
-            directives[words[0]] = " ".join(words[1:])
+            name = words[0].lower()
+            directives[name] = "<duplicate>" if name in directives else " ".join(words[1:])
     return directives
+
+
+def _connect_src_problems(value: str) -> list[str]:
+    """connect-src may hold 'self' and explicit ws/wss origins only: no
+    wildcard, no bare scheme, nothing that widens where the page can talk to."""
+    tokens = value.split()
+    problems = [] if tokens[:1] == ["'self'"] else ["must start with 'self'"]
+    for token in tokens[1:]:
+        if "*" in token or not re.fullmatch(r"wss?://[^\s/]+", token):
+            problems.append(f"source {token!r} is not an explicit ws/wss origin")
+    return problems
 
 
 def check_csp() -> list[str]:
@@ -140,10 +172,13 @@ def check_csp() -> list[str]:
                         f"but {baseline_rel} has {baseline.get(name)!r}"
                     )
         host = directives.get(CSP_HOST_DIRECTIVE)
-        if host is None or not host.startswith("'self'"):
-            findings.append(
-                f"{rel}: CSP {CSP_HOST_DIRECTIVE} must start with 'self', got {host!r}"
-            )
+        if host is None:
+            findings.append(f"{rel}: CSP has no {CSP_HOST_DIRECTIVE}")
+            continue
+        findings.extend(
+            f"{rel}: CSP {CSP_HOST_DIRECTIVE} {problem}, got {host!r}"
+            for problem in _connect_src_problems(host)
+        )
     return findings
 
 
@@ -224,9 +259,9 @@ def main() -> int:
     client_files = [
         p for p in sorted(src_root.rglob("*.ts")) if p.relative_to(src_root).parts[0] != "bench"
     ]
-    client_html = ROOT / "client" / "index.html"
-    if client_html.exists():
-        client_files.append(client_html)
+    for page in (ROOT / "client" / "index.html", ROOT / "client" / "public" / "404.html"):
+        if page.exists():
+            client_files.append(page)
     server_files = sorted((ROOT / "server" / "app").rglob("*.py"))
 
     findings: list[str] = []

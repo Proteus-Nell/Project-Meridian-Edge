@@ -89,7 +89,8 @@ if (outDir !== null) {
   mkdirSync(outDir, { recursive: true });
   const file = path.join(outDir, "bundle.json");
   writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-  console.log(`wrote ${file}\n`);
+  // stderr: with --json, stdout must carry nothing but the JSON document.
+  console.error(`wrote ${file}\n`);
 }
 
 const asJson = process.argv.includes("--json");

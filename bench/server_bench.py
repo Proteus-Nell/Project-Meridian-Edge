@@ -147,17 +147,23 @@ def bench_b5_memory(sessions: int) -> FootprintResult:
     from app.models import SessionToken  # type: ignore[import-not-found]
     from app.security import hash_token, new_session_token  # type: ignore[import-not-found]
 
+    # The first ORM instance in a process runs SQLAlchemy's one-time mapper
+    # configuration; built and dropped before tracing starts, so that cost is
+    # not charged to the sessions being measured.
+    SessionToken(token_hash=hash_token(new_session_token()), user_id=0, last_used=0.0)
     gc.collect()
     tracemalloc.start()
-    base = tracemalloc.get_traced_memory()[0]
-    held: list[SessionToken] = []
-    for i in range(sessions):
-        token = new_session_token()
-        held.append(
-            SessionToken(token_hash=hash_token(token), user_id=i, last_used=0.0, revoked=False)
-        )
-    used = tracemalloc.get_traced_memory()[0] - base
-    tracemalloc.stop()
+    try:
+        base = tracemalloc.get_traced_memory()[0]
+        held: list[SessionToken] = []
+        for i in range(sessions):
+            token = new_session_token()
+            held.append(
+                SessionToken(token_hash=hash_token(token), user_id=i, last_used=0.0, revoked=False)
+            )
+        used = tracemalloc.get_traced_memory()[0] - base
+    finally:
+        tracemalloc.stop()
     assert len(held) == sessions  # keep `held` alive across the measurement
     return FootprintResult(
         suite="B5",

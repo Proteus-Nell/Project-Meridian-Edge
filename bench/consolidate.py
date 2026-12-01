@@ -155,7 +155,9 @@ def _sig3(value: float) -> str:
 def fmt_us(microseconds: float | None) -> str:
     if microseconds is None or microseconds <= 0:
         return "-"
-    if microseconds >= 1000:
+    # Compared after rounding: 999.7 us rounds to 1000 at three figures, and
+    # must read "1.00 ms", not "1000 us".
+    if float(f"{microseconds:.3g}") >= 1000:
         return f"{_sig3(microseconds / 1000)} ms"
     return f"{_sig3(microseconds)} us"
 
@@ -229,7 +231,20 @@ def _browser_counts(result: dict[str, Any]) -> str | None:
     text = f"{int(samples):,} samples per row"
     warmup = result.get("warmup")
     if isinstance(warmup, (int, float)):
-        text += f" after {int(warmup):,} discarded warm-up"
+        text += f" after {int(warmup):,} discarded warm-up calls"
+    # The batch is per row, and not every suite batches: B4 times one call
+    # per sample, which "a batch of calls" would misstate.
+    batches = {
+        int(stats["batch"])
+        for row in result.get("rows") or []
+        if isinstance(row, dict)
+        for stats in row.values()
+        if isinstance(stats, dict) and isinstance(stats.get("batch"), (int, float))
+    }
+    if batches == {1}:
+        return f"{text}, one call per sample"
+    if len(batches) == 1:
+        return f"{text}, each sample timing a batch of {batches.pop():,} calls"
     return f"{text}, each sample timing a batch of calls"
 
 
@@ -261,9 +276,22 @@ def _gap_sentence(name: str, ratios: list[float]) -> str | None:
     if not ratios:
         return None
     low, high = min(ratios), max(ratios)
-    if round(low) == round(high):
-        return f"{name} runs about x{round(low)} slower in the browser than through OpenSSL"
-    return f"{name} runs x{round(low)}-x{round(high)} slower in the browser than through OpenSSL"
+
+    def factor(ratio: float) -> str:
+        return f"x{round(ratio)}" if ratio >= 10 else f"x{ratio:.1f}"
+
+    # A ratio below 1 means the browser was faster; rounding it to "x0 slower"
+    # would state the opposite of the measurement.
+    if high < 1:
+        return f"{name} runs {factor(1 / high)}-{factor(1 / low)} faster in the browser than through OpenSSL"
+    if low < 1:
+        return (
+            f"{name} ranges from {factor(1 / low)} faster to {factor(high)} slower "
+            "in the browser than through OpenSSL"
+        )
+    if factor(low) == factor(high):
+        return f"{name} runs about {factor(low)} slower in the browser than through OpenSSL"
+    return f"{name} runs {factor(low)}-{factor(high)} slower in the browser than through OpenSSL"
 
 
 # ----- sections ------------------------------------------------------------

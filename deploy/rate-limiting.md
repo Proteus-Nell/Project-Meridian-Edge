@@ -95,13 +95,38 @@ http {
 
 Then, inside the `server { }` block, apply the general zone to the API and the
 strict zone to the auth paths. The strict `location`s need their own `proxy_pass`
-because a more specific prefix wins outright:
+because a more specific prefix wins outright, and for the same reason they need
+the full set of proxy headers: nginx inherits none of `/v1/`'s. Without
+`X-Forwarded-For` the server sees every client as this proxy, which collapses the
+app's own per-IP limits on exactly these endpoints into one shared bucket; without
+`proxy_hide_header` the response carries two HSTS headers.
 
 ```nginx
         # Strict limit on the unauthenticated brute-force surface.
-        location /v1/login/  { limit_req zone=meridian_auth burst=5 nodelay; proxy_pass http://server:8000; }
-        location /v1/register { limit_req zone=meridian_auth burst=3 nodelay; proxy_pass http://server:8000; }
-        location /v1/recover  { limit_req zone=meridian_auth burst=3 nodelay; proxy_pass http://server:8000; }
+        location /v1/login/ {
+            limit_req zone=meridian_auth burst=5 nodelay;
+            proxy_pass http://server:8000;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_hide_header Strict-Transport-Security;
+        }
+        location /v1/register {
+            limit_req zone=meridian_auth burst=3 nodelay;
+            proxy_pass http://server:8000;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_hide_header Strict-Transport-Security;
+        }
+        location /v1/recover {
+            limit_req zone=meridian_auth burst=3 nodelay;
+            proxy_pass http://server:8000;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_hide_header Strict-Transport-Security;
+        }
 
         # General limit on everything else under /v1/ (this is the existing
         # block from nginx.conf, with two lines added).

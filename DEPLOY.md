@@ -32,8 +32,11 @@ Pick a route:
 | **B. Caddy** | Caddy (container) | **automatic** (Let's Encrypt) | most people: the simplest hardened HTTPS deploy |
 | **C. Single box** | Caddy (host) | **automatic** | 10-20 users on one small VPS, no container orchestration |
 
-All three keep the same hardening posture (non-root, read-only filesystems,
-TLS 1.3, the exact CSP/HSTS header set, WS origin allowlist). **If you do not
+All three keep the same hardening posture (read-only filesystems, TLS 1.3, the
+exact CSP/HSTS header set, WS origin allowlist) and run the app server as a
+non-root user. One difference: the Route B Caddy container runs as the official
+image's default root user, because it binds 80/443 itself and keeps its ACME
+state in a root-owned `/data` volume; Route A's nginx runs non-root on 8080/8443. **If you do not
 want to think about certificates, use Route B or C**: Caddy fetches and renews
 TLS for you, and negotiates the post-quantum TLS group with no OpenSSL wrangling.
 
