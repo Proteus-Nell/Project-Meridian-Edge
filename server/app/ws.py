@@ -31,6 +31,7 @@ from .constants import (
     WS_FRAME_RATE_WINDOW_SECONDS,
     WS_MAX_FRAME_BYTES,
 )
+from .deps import client_ip
 from .models import QueuedMessage, SessionToken
 from .security import hash_token, new_session_token
 from .security_log import record_security_event
@@ -156,10 +157,6 @@ async def _receive_text(websocket: WebSocket) -> str | None:
     return text if isinstance(text, str) else None
 
 
-def _client_ip(websocket: WebSocket) -> str:
-    client = websocket.client
-    return client.host if client is not None else "unknown"
-
 
 def _session_live(maker: sessionmaker[Session], token_id: int) -> bool:
     """True while the socket's session token still exists and is unrevoked.
@@ -199,7 +196,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
         origin = websocket.headers.get("origin", "")
         if origin not in allowed_origins:
             record_security_event(
-                "origin_rejected", endpoint="/v1/ws", client_ip=_client_ip(websocket)
+                "origin_rejected", endpoint="/v1/ws", client_ip=client_ip(websocket)
             )
             await _close(websocket, WS_CLOSE_BAD_ORIGIN)
             return
@@ -241,7 +238,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
             record_security_event(
                 "auth_failure",
                 endpoint="/v1/ws",
-                client_ip=_client_ip(websocket),
+                client_ip=client_ip(websocket),
                 reason="invalid_token",
             )
             await _close(websocket, WS_CLOSE_AUTH_FAILED)
@@ -277,7 +274,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                 return
             if not budget.allow():
                 record_security_event(
-                    "rate_limit_exceeded", endpoint="/v1/ws", client_ip=_client_ip(websocket)
+                    "rate_limit_exceeded", endpoint="/v1/ws", client_ip=client_ip(websocket)
                 )
                 await _close(websocket, WS_CLOSE_RATE_LIMITED)
                 return

@@ -15,15 +15,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .constants import SESSION_IDLE_SECONDS
-from .deps import get_session, route_template
+from .deps import client_ip, get_session, route_template
 from .models import SessionToken, User
 from .security import hash_token
 from .security_log import record_security_event
-
-
-def _client_ip(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
 
 
 @dataclass
@@ -71,7 +66,7 @@ def require_auth(
         record_security_event(
             "auth_failure",
             endpoint=route_template(request),
-            client_ip=_client_ip(request),
+            client_ip=client_ip(request),
             reason="invalid_token",
         )
         raise _unauthorized()

@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from .. import uid as uid_module
 from ..constants import RECOVERY_CODE_COUNT
-from ..deps import get_session
+from ..deps import client_ip, enforce_rate_limit, get_session
 from ..models import (
     OneTimePrekey,
     OpkBatch,
@@ -42,7 +42,6 @@ from ..models import (
     SignedPrekey,
     User,
 )
-from ..rate_limit import TokenBucketLimiter
 from ..schemas import RecoverRequest, RecoverResponse
 from ..security import (
     generate_recovery_codes,
@@ -67,10 +66,6 @@ def _get_dummy_hash() -> str:
     return _dummy_hash
 
 
-def _client_key(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
-
 
 @router.post("/recover")
 def recover(
@@ -78,12 +73,7 @@ def recover(
     request: Request,
     session: Annotated[Session, Depends(get_session)],
 ) -> RecoverResponse:
-    limiter: TokenBucketLimiter = request.app.state.recover_limiter
-    if not limiter.allow(_client_key(request)):
-        record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_key(request)
-        )
-        raise HTTPException(status_code=429, detail="rate_limited")
+    enforce_rate_limit(request, request.app.state.recover_limiter, client_ip(request))
 
     user = session.execute(
         select(User).where(User.uid == payload.uid)
@@ -130,7 +120,7 @@ def recover(
         record_security_event(
             "auth_failure",
             endpoint=request.url.path,
-            client_ip=_client_key(request),
+            client_ip=client_ip(request),
             reason="invalid_recovery_code",
         )
         raise HTTPException(status_code=401, detail="auth_failed")

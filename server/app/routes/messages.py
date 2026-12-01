@@ -20,19 +20,14 @@ from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
 from ..constants import MAX_PAYLOAD_BYTES, MAX_QUEUED_BYTES_PER_RECIPIENT, MESSAGE_TTL_SECONDS
-from ..deps import get_session
+from ..deps import client_ip, enforce_rate_limit, get_session
 from ..models import QueuedMessage, User
-from ..rate_limit import TokenBucketLimiter
 from ..schemas import AckRequest, MessagesResponse, QueuedMessageOut, SendMessageRequest
 from ..security_log import record_security_event
 from ..ws import WsHub
 
 router = APIRouter(prefix="/v1")
 
-
-def _client_ip(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
 
 
 def _sweep_expired(session: Session, recipient_id: int, now: float) -> None:
@@ -63,12 +58,7 @@ async def send_message(
     session: Annotated[Session, Depends(get_session)],
     ctx: Annotated[AuthContext, Depends(require_auth)],
 ) -> None:
-    limiter: TokenBucketLimiter = request.app.state.message_send_limiter
-    if not limiter.allow(ctx.user.uid):
-        record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_ip(request)
-        )
-        raise HTTPException(status_code=429, detail="rate_limited")
+    enforce_rate_limit(request, request.app.state.message_send_limiter, ctx.user.uid)
 
     envelope = payload.decoded_envelope()
     if len(envelope) > MAX_PAYLOAD_BYTES:
@@ -105,7 +95,7 @@ async def send_message(
         # while the refusal unwinds through an await.
         session.commit()
         record_security_event(
-            "queue_full", endpoint=request.url.path, client_ip=_client_ip(request)
+            "queue_full", endpoint=request.url.path, client_ip=client_ip(request)
         )
         raise HTTPException(status_code=507, detail="queue_full")
     recipient_id = recipient.id

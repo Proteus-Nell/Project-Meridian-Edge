@@ -19,18 +19,12 @@ from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
 from ..constants import OPK_UNCONSUMED_CAP
-from ..deps import get_session
+from ..deps import enforce_rate_limit, get_session
 from ..models import OneTimePrekey, OpkBatch, SignedPrekey, User
-from ..rate_limit import TokenBucketLimiter
 from ..schemas import KeysStatusResponse, OpkUploadRequest, SpkUploadRequest
-from ..security_log import record_security_event
 
 router = APIRouter(prefix="/v1/keys")
 
-
-def _client_ip(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
 
 
 def _check_upload_budget(request: Request, uid: str) -> None:
@@ -41,12 +35,7 @@ def _check_upload_budget(request: Request, uid: str) -> None:
     Keyed on the UID (the account doing the writing); the log records only the
     endpoint and source IP, never the key the limiter buckets on.
     """
-    limiter: TokenBucketLimiter = request.app.state.keys_upload_limiter
-    if not limiter.allow(uid):
-        record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_ip(request)
-        )
-        raise HTTPException(status_code=429, detail="rate_limited")
+    enforce_rate_limit(request, request.app.state.keys_upload_limiter, uid)
 
 
 @router.post("/spk", status_code=204)

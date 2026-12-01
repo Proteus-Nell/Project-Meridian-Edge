@@ -31,10 +31,9 @@ from sqlalchemy.orm import Session
 
 from ..auth import AuthContext, require_auth
 from ..constants import NONCE_BYTES, NONCE_TTL_SECONDS
-from ..deps import get_session
+from ..deps import client_ip, enforce_rate_limit, get_session
 from ..models import LoginNonce, SessionToken, User
 from ..pqc import burn_verification_time, verify_mldsa65
-from ..rate_limit import TokenBucketLimiter
 from ..schemas import ChallengeRequest, ChallengeResponse, TokenResponse, VerifyRequest
 from ..security import hash_token, new_session_token
 from ..security_log import record_security_event
@@ -42,10 +41,6 @@ from ..ws import WsHub, close_sessions_from_thread
 
 router = APIRouter(prefix="/v1")
 
-
-def _client_key(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else "unknown"
 
 
 def _origin(request: Request) -> str:
@@ -62,7 +57,7 @@ def _require_allowed_origin(request: Request) -> None:
     allowed: list[str] | None = request.app.state.allowed_origins
     if allowed is not None and _origin(request) not in allowed:
         record_security_event(
-            "origin_rejected", endpoint=request.url.path, client_ip=_client_key(request)
+            "origin_rejected", endpoint=request.url.path, client_ip=client_ip(request)
         )
         raise HTTPException(status_code=403, detail="forbidden_origin")
 
@@ -82,12 +77,7 @@ def challenge(
     # limiter (so it cannot burn a legitimate client's budget) and never
     # writes a nonce row.
     _require_allowed_origin(request)
-    limiter: TokenBucketLimiter = request.app.state.login_challenge_limiter
-    if not limiter.allow(_client_key(request)):
-        record_security_event(
-            "rate_limit_exceeded", endpoint=request.url.path, client_ip=_client_key(request)
-        )
-        raise HTTPException(status_code=429, detail="rate_limited")
+    enforce_rate_limit(request, request.app.state.login_challenge_limiter, client_ip(request))
 
     now: float = request.app.state.clock()
     origin = _origin(request)
@@ -157,7 +147,7 @@ def verify(
         record_security_event(
             "auth_failure",
             endpoint=request.url.path,
-            client_ip=_client_key(request),
+            client_ip=client_ip(request),
             reason="invalid_nonce_or_uid",
         )
         raise HTTPException(status_code=401, detail="auth_failed")
@@ -169,7 +159,7 @@ def verify(
         record_security_event(
             "signature_verification_failed",
             endpoint=request.url.path,
-            client_ip=_client_key(request),
+            client_ip=client_ip(request),
         )
         raise HTTPException(status_code=401, detail="auth_failed")
 
